@@ -10,4 +10,7 @@ dpkg --compare-versions "$patched" lt "$base+b1"
 dpkg --compare-versions "$patched" lt 4:26.08.2-3
 dpkg --compare-versions "$patched" lt 4:26.12.0-1
 dpkg --compare-versions "$base+b1+0meetings$rev" gt "$base+b1"
-for script in scripts/* tests/*; do bash -n "$script"; done
+for script in scripts/* tests/*; do
+    if grep -q "^#!/bin/bash" "$script"; then bash -n "$script"; fi
+done
+python3 -c 'import ast, pathlib; ast.parse(pathlib.Path("scripts/notify-failure").read_text())'

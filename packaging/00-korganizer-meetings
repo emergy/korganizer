@@ -1,3 +1,11 @@
-Package: kdepim-runtime
+Package: korganizer libkpim6eventviews6 libeventviews-data libeventviews-dev kdepim-runtime libkpim6calendarutils6 libkcalendarutils-data libkcalendarutils-dev libkpim6calendarsupport6 libcalendarsupport-data libcalendarsupport-dev
 Pin: release o=emergy-korganizer
-Pin-Priority: 500
+Pin-Priority: 700
+
+Package: korganizer libkpim6eventviews6 libeventviews-data kdepim-runtime
+Pin: version /[+]0meetings[0-9]+$/
+Pin-Priority: 700
+
+Package: *
+Pin: release o=emergy-korganizer
+Pin-Priority: -1

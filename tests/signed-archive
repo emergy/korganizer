@@ -10,4 +10,4 @@ APT_KEY_FINGERPRINT=$(gpg --batch --with-colons --list-keys | awk -F: '$1 == "fp
 test -n "$APT_KEY_FINGERPRINT"
 scripts/archive "${1:?Bundle directory}" "${2:?New archive directory}"
 scripts/check-archive "$2"
-tests/pin
+tests/pin "$2"

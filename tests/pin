@@ -18,3 +18,10 @@ if [[ $version == 4:26.08.*+0meetings* ]]; then
     cp packaging/00-korganizer-meetings "$dir/"
     test "$(candidate)" = "$version"
 fi
+cp packaging/00-korganizer-meetings "$dir/"
+for deb in "${1:-/archive}"/pool/*/*/*.deb; do
+    pkg=$(dpkg-deb -f "$deb" Package)
+    version=$(dpkg-deb -f "$deb" Version)
+    apt-cache -o Dir::Etc::preferencesparts="$dir" policy "$pkg" |
+        awk -v v="$version" '$1=="Candidate:" && $2==v {found=1} $1==v && $2==700 {pinned=1} END {exit !(found && pinned)}'
+done

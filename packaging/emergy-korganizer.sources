@@ -1,0 +1,7 @@
+Types: deb deb-src
+URIs: https://emergy.github.io/korganizer/
+Suites: testing
+Components: main
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/emergy-korganizer.gpg
+Valid-Until-Max: 604800
