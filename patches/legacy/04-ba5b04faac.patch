@@ -1,0 +1,75 @@
+From ba5b04faac6f24d58c6442e938bd71ca6652c652 Mon Sep 17 00:00:00 2001
+From: Stefan Huber <shuber@sthu.org>
+Date: Thu, 19 Nov 2026 20:50:41 +0100
+Subject: [PATCH] EWS: Send the streaming connection timeout in minutes
+
+Since the port to std::chrono, the timeout of GetStreamingEvents is held
+in seconds, so the request contained a ConnectionTimeout of 1800, while
+EWS expects minutes between 1 and 30. Hold the timeout in minutes, so
+that passing seconds no longer compiles, and restore the default of 30
+minutes.
+
+CCBUG: 492489
+(cherry picked from commit a5043676d01f94d79390bca1b4c1eeb95f1b2c3e)
+---
+ resources/ews/ewsclient/ewsgetstreamingeventsrequest.cpp     | 2 +-
+ resources/ews/ewsclient/ewsgetstreamingeventsrequest.h       | 5 +++--
+ .../ews/test/unittests/ewsgetstreamingeventsrequest_ut.cpp   | 4 +++-
+ 3 files changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/resources/ews/ewsclient/ewsgetstreamingeventsrequest.cpp b/resources/ews/ewsclient/ewsgetstreamingeventsrequest.cpp
+index 4d801e4d3..f365bc09a 100644
+--- a/resources/ews/ewsclient/ewsgetstreamingeventsrequest.cpp
++++ b/resources/ews/ewsclient/ewsgetstreamingeventsrequest.cpp
+@@ -17,7 +17,7 @@ static constexpr auto respChunkTimeout = 250ms;
+ 
+ EwsGetStreamingEventsRequest::EwsGetStreamingEventsRequest(EwsClient &client, QObject *parent)
+     : EwsEventRequestBase(client, QStringLiteral("GetStreamingEvents"), parent)
+-    , mTimeout(30s)
++    , mTimeout(30min)
+     , mRespTimer(this)
+ {
+     mRespTimer.setInterval(respChunkTimeout);
+diff --git a/resources/ews/ewsclient/ewsgetstreamingeventsrequest.h b/resources/ews/ewsclient/ewsgetstreamingeventsrequest.h
+index 40fa3d629..022aa7e40 100644
+--- a/resources/ews/ewsclient/ewsgetstreamingeventsrequest.h
++++ b/resources/ews/ewsclient/ewsgetstreamingeventsrequest.h
+@@ -20,7 +20,7 @@ class EwsGetStreamingEventsRequest : public EwsEventRequestBase
+     EwsGetStreamingEventsRequest(EwsClient &client, QObject *parent);
+     ~EwsGetStreamingEventsRequest() override;
+ 
+-    void setTimeout(std::chrono::seconds timeout)
++    void setTimeout(std::chrono::minutes timeout)
+     {
+         mTimeout = timeout;
+     }
+@@ -35,6 +35,7 @@ protected Q_SLOTS:
+     void requestDataTimeout();
+ 
+ protected:
+-    std::chrono::seconds mTimeout;
++    // EWS expects the connection timeout in minutes, between 1 and 30.
++    std::chrono::minutes mTimeout;
+     QTimer mRespTimer;
+ };
+diff --git a/resources/ews/test/unittests/ewsgetstreamingeventsrequest_ut.cpp b/resources/ews/test/unittests/ewsgetstreamingeventsrequest_ut.cpp
+index 433cd06d3..65327d55b 100644
+--- a/resources/ews/test/unittests/ewsgetstreamingeventsrequest_ut.cpp
++++ b/resources/ews/test/unittests/ewsgetstreamingeventsrequest_ut.cpp
+@@ -117,13 +117,15 @@ void UtEwsGetStreamingEventsRequest::eventsWhileConnectionOpen()
+     std::unique_ptr<EwsGetStreamingEventsRequest> req(new EwsGetStreamingEventsRequest(client, nullptr));
+     req->setAutoDelete(false);
+     req->setSubscriptionId(u"sub1"_s);
+-    req->setTimeout(std::chrono::seconds(30 * 60));
++    req->setTimeout(std::chrono::minutes(30));
+     QSignalSpy eventsSpy(req.get(), &EwsGetStreamingEventsRequest::eventsReceived);
+     QSignalSpy resultSpy(req.get(), &KJob::result);
+     req->start();
+ 
+     QTRY_VERIFY(server.requestData.contains("</soap:Envelope>"));
+     QVERIFY(server.requestData.contains("GetStreamingEvents"));
++    // The connection timeout is given in minutes.
++    QVERIFY(server.requestData.contains("ConnectionTimeout>30</"));
+ 
+     server.writeResponseHeader();
+     server.conn->write(chunk(streamingResponse(newMailNotification)));

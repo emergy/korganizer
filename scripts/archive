@@ -1,0 +1,40 @@
+#!/bin/bash
+# Создание архива не требует прав root.
+set -euo pipefail
+export LC_ALL=C
+input=$(realpath "${1:?Directory produced by bundle}")
+mkdir -p "${2:?Destination}"
+cd "$2"
+test -z "$(ls -A "$PWD")"
+fingerprint=${APT_KEY_FINGERPRINT:?Specify the primary fingerprint}
+[[ $fingerprint =~ ^[A-F0-9]{40}$ ]]
+gpg --batch --export-options export-minimal --export "$fingerprint" > archive-keyring.gpg
+test -s archive-keyring.gpg
+cp -r "$input/pool" .
+dist=dists/testing
+binary=$dist/main/binary-amd64
+source=$dist/main/source
+mkdir -p "$binary" "$source"
+dpkg-scanpackages --arch amd64 pool > "$binary/Packages"
+dpkg-scansources pool > "$source/Sources"
+test "$(grep -c '^Package: ' "$binary/Packages")" = 4
+test "$(grep -c '^Package: ' "$source/Sources")" = 2
+gzip -nk "$binary/Packages" "$source/Sources"
+apt-ftparchive -o APT::FTPArchive::Release::Origin=emergy-korganizer \
+    -o APT::FTPArchive::Release::Label=emergy-korganizer \
+    -o APT::FTPArchive::Release::Codename=testing \
+    -o APT::FTPArchive::Release::Suite=testing \
+    -o APT::FTPArchive::Release::Architectures=amd64 \
+    -o APT::FTPArchive::Release::Components=main \
+    -o APT::FTPArchive::Release::Acquire-By-Hash=yes release "$dist" > Release.tmp
+sed -i "1iValid-Until: $(date -Ru -d '+7 days')" Release.tmp
+mv Release.tmp "$dist/Release"
+for file in "$binary/Packages"{,.gz} "$source/Sources"{,.gz}; do
+    for hash in SHA256 SHA512; do
+        dir="${file%/*}/by-hash/$hash"
+        mkdir -p "$dir"
+        cp "$file" "$dir/$("${hash,,}sum" "$file" | cut -d' ' -f1)"
+    done
+done
+gpg --batch --local-user "$fingerprint" --clearsign -o "$dist/InRelease" "$dist/Release"
+gpgv --keyring "$PWD/archive-keyring.gpg" "$dist/InRelease"

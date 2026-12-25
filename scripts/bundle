@@ -1,0 +1,36 @@
+#!/bin/bash
+# Обе сборки используют один и тот же снимок APT.
+set -euo pipefail
+export LC_ALL=C
+cd "$(dirname "$0")/.."
+out=$(realpath -m "${1:?Output directory}")
+state=$(realpath -m "${2:-/previous}")
+mkdir -p "$out"
+test -z "$(ls -A "$out")"
+read -r support _ < <(scripts/version calendarsupport)
+if dpkg --compare-versions "$support" ge 4:26.12.0; then
+    viewer=calendarsupport
+else
+    viewer=kcalutils
+fi
+for src in "$viewer" kdepim-runtime; do
+    read -r source version < <(scripts/version "$src")
+    key="$src/${version#*:}"
+    dest="$out/pool/$key"
+    manifest="$out/recipes/$key"
+    mkdir -p "$dest" "$out/recipes/$src"
+    recipe=$(sha256sum revision scripts/{build,version,prepare} patches/*.patch patches/legacy/*.patch | sha256sum | cut -d' ' -f1)
+    if [[ -f $state/recipes/$key ]]; then
+        echo "Reusing $src $version"
+        cmp <(echo "$recipe") <(head -n1 "$state/recipes/$key") || { echo "Build inputs changed. Increase revision." >&2; exit 1; }
+        cp -r "$state/pool/$key/." "$dest/"
+        cp "$state/recipes/$key" "$manifest"
+        (cd "$dest"; tail -n+2 "$manifest" | sha256sum --check --strict; cmp <(sha256sum -- *) <(tail -n+2 "$manifest"))
+    else
+        test ! -e "$state/pool/$key"
+        scripts/build "$src" "$dest"
+        { echo "$recipe"; (cd "$dest"; sha256sum -- *); } > "$manifest"
+    fi
+    test -s "$dest/${src}_${version#*:}.dsc"
+    echo "$src $source $version"
+done

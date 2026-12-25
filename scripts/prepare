@@ -1,0 +1,8 @@
+#!/bin/bash
+# Только для чистого контейнера debian:testing.
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+test "$(dpkg --print-architecture)" = amd64
+sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources
+apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update
+apt-get install -y --no-install-recommends build-essential dpkg-dev fakeroot patch ca-certificates

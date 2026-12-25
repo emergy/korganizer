@@ -1,0 +1,28 @@
+#!/bin/bash
+# В одноразовом контейнере одновременно проверяем подпись, индексы и совместимость с KOrganizer.
+set -euo pipefail
+export LC_ALL=C
+archive=${1:-/archive}
+cat > /etc/apt/sources.list.d/meetings.sources <<SOURCES
+Types: deb deb-src
+URIs: file:$archive
+Suites: testing
+Components: main
+Architectures: amd64
+Signed-By: $archive/archive-keyring.gpg
+SOURCES
+apt-get -o APT::Update::Error-Mode=any update
+packages=()
+for deb in "$archive"/pool/*/*/*.deb; do
+    pkg=$(dpkg-deb -f "$deb" Package)
+    version=$(dpkg-deb -f "$deb" Version)
+    [[ $version == *+0meetings* ]]
+    candidate=$(apt-cache policy "$pkg" | awk '$1 == "Candidate:" {print $2}')
+    if [[ $version != "$candidate" ]]; then
+        apt-cache policy "$pkg"
+        exit 1
+    fi
+    packages+=("$pkg=$candidate")
+done
+[[ ${#packages[@]} == 4 ]]
+apt-get -s --no-install-recommends install korganizer "${packages[@]}"

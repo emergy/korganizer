@@ -1,0 +1,3 @@
+Package: kdepim-runtime
+Pin: release o=emergy-korganizer
+Pin-Priority: 500

@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+rev=$(cat revision)
+base=4:26.08.2-2
+patched="$base+0meetings$rev"
+dpkg --compare-versions "$base" lt "$patched"
+dpkg --compare-versions "$base+0ews1" lt "$patched"
+dpkg --compare-versions "$patched" lt "$base+b1"
+dpkg --compare-versions "$patched" lt 4:26.08.2-3
+dpkg --compare-versions "$patched" lt 4:26.12.0-1
+dpkg --compare-versions "$base+b1+0meetings$rev" gt "$base+b1"
+for script in scripts/* tests/*; do bash -n "$script"; done

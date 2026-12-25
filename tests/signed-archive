@@ -1,0 +1,13 @@
+#!/bin/bash
+# Запускать в одноразовом контейнере, чтобы тестовый ключ не попал в рабочее окружение.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export GNUPGHOME
+GNUPGHOME=$(mktemp -d)
+gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key 'Local build test <test@example.org>' ed25519 sign 1d
+export APT_KEY_FINGERPRINT
+APT_KEY_FINGERPRINT=$(gpg --batch --with-colons --list-keys | awk -F: '$1 == "fpr" {print $10; exit}')
+test -n "$APT_KEY_FINGERPRINT"
+scripts/archive "${1:?Bundle directory}" "${2:?New archive directory}"
+scripts/check-archive "$2"
+tests/pin

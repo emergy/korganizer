@@ -1,0 +1,267 @@
+From aa75897cf160c25c4298e55b947ec1d7df3c0127 Mon Sep 17 00:00:00 2001
+From: Stefan Huber <shuber@sthu.org>
+Date: Tue, 24 Nov 2026 19:11:28 +0100
+Subject: [PATCH] EWS: Fix compiler warnings
+
+Check the result of opening the XML dump files and of registering a
+special collection, and log a warning on failure, instead of ignoring
+return values declared nodiscard.
+
+Rename or remove local variables that shadowed others: the second
+item ID in EwsFetchItemsJob was the same as the outer one.
+
+(cherry picked from commit 0d2c15efd323254447afc62e3811675fe87ce749)
+---
+ .../ewsgetstreamingeventsrequest.cpp          | 13 ++++---
+ .../ewsclient/ewspoxautodiscoverrequest.cpp   | 39 ++++++++++++-------
+ resources/ews/ewsclient/ewspropertyfield.cpp  | 10 ++---
+ resources/ews/ewsclient/ewsrequest.cpp        | 39 ++++++++++++-------
+ resources/ews/ewsfetchitempayloadjob.cpp      |  4 +-
+ resources/ews/ewsfetchitemsjob.cpp            |  1 -
+ resources/ews/ewsitemhandler.cpp              |  7 ++--
+ resources/ews/ewsresource.cpp                 |  5 ++-
+ resources/ews/tags/ewsakonaditagssyncjob.cpp  |  6 +--
+ 9 files changed, 73 insertions(+), 51 deletions(-)
+
+diff --git a/resources/ews/ewsclient/ewsgetstreamingeventsrequest.cpp b/resources/ews/ewsclient/ewsgetstreamingeventsrequest.cpp
+index f365bc09a2..1db2163e2f 100644
+--- a/resources/ews/ewsclient/ewsgetstreamingeventsrequest.cpp
++++ b/resources/ews/ewsclient/ewsgetstreamingeventsrequest.cpp
+@@ -78,11 +78,14 @@ void EwsGetStreamingEventsRequest::requestDataTimeout()
+         ewsLogDir.setAutoRemove(false);
+         if (ewsLogDir.isValid()) {
+             QTemporaryFile dumpFile(ewsLogDir.path() + QStringLiteral("/ews_xmldump_XXXXXXX.xml"));
+-            dumpFile.open();
+-            dumpFile.setAutoRemove(false);
+-            dumpFile.write(mResponseData);
+-            qCDebug(EWSCLI_PROTO_LOG) << "response dumped to" << dumpFile.fileName();
+-            dumpFile.close();
++            if (dumpFile.open()) {
++                dumpFile.setAutoRemove(false);
++                dumpFile.write(mResponseData);
++                qCDebug(EWSCLI_PROTO_LOG) << "response dumped to" << dumpFile.fileName();
++                dumpFile.close();
++            } else {
++                qCWarning(EWSCLI_PROTO_LOG) << "failed to dump response:" << dumpFile.errorString();
++            }
+         }
+     }
+ 
+diff --git a/resources/ews/ewsclient/ewspoxautodiscoverrequest.cpp b/resources/ews/ewsclient/ewspoxautodiscoverrequest.cpp
+index 7a6c37e132..145c3ea1e8 100644
+--- a/resources/ews/ewsclient/ewspoxautodiscoverrequest.cpp
++++ b/resources/ews/ewsclient/ewspoxautodiscoverrequest.cpp
+@@ -108,11 +108,14 @@ void EwsPoxAutodiscoverRequest::requestResult(KJob *job)
+         ewsLogDir.setAutoRemove(false);
+         if (ewsLogDir.isValid()) {
+             QTemporaryFile dumpFile(ewsLogDir.path() + QStringLiteral("/ews_xmldump_XXXXXXX.xml"));
+-            dumpFile.open();
+-            dumpFile.setAutoRemove(false);
+-            dumpFile.write(mResponseData.toUtf8());
+-            qCDebug(EWSCLI_PROTO_LOG) << "response dumped to" << dumpFile.fileName();
+-            dumpFile.close();
++            if (dumpFile.open()) {
++                dumpFile.setAutoRemove(false);
++                dumpFile.write(mResponseData.toUtf8());
++                qCDebug(EWSCLI_PROTO_LOG) << "response dumped to" << dumpFile.fileName();
++                dumpFile.close();
++            } else {
++                qCWarning(EWSCLI_PROTO_LOG) << "failed to dump response:" << dumpFile.errorString();
++            }
+         }
+     }
+ 
+@@ -255,17 +258,23 @@ void EwsPoxAutodiscoverRequest::dump() const
+     ewsLogDir.setAutoRemove(false);
+     if (ewsLogDir.isValid()) {
+         QTemporaryFile reqDumpFile(ewsLogDir.path() + QStringLiteral("/ews_xmlreqdump_XXXXXXX.xml"));
+-        reqDumpFile.open();
+-        reqDumpFile.setAutoRemove(false);
+-        reqDumpFile.write(mBody.toUtf8());
+-        reqDumpFile.close();
++        if (reqDumpFile.open()) {
++            reqDumpFile.setAutoRemove(false);
++            reqDumpFile.write(mBody.toUtf8());
++            reqDumpFile.close();
++            qCDebug(EWSCLI_LOG) << "request  dumped to" << reqDumpFile.fileName();
++        } else {
++            qCWarning(EWSCLI_LOG) << "failed to dump request:" << reqDumpFile.errorString();
++        }
+         QTemporaryFile resDumpFile(ewsLogDir.path() + QStringLiteral("/ews_xmlresdump_XXXXXXX.xml"));
+-        resDumpFile.open();
+-        resDumpFile.setAutoRemove(false);
+-        resDumpFile.write(mResponseData.toUtf8());
+-        resDumpFile.close();
+-        qCDebug(EWSCLI_LOG) << "request  dumped to" << reqDumpFile.fileName();
+-        qCDebug(EWSCLI_LOG) << "response dumped to" << resDumpFile.fileName();
++        if (resDumpFile.open()) {
++            resDumpFile.setAutoRemove(false);
++            resDumpFile.write(mResponseData.toUtf8());
++            resDumpFile.close();
++            qCDebug(EWSCLI_LOG) << "response dumped to" << resDumpFile.fileName();
++        } else {
++            qCWarning(EWSCLI_LOG) << "failed to dump response:" << resDumpFile.errorString();
++        }
+     } else {
+         qCWarning(EWSCLI_LOG) << "failed to dump request and response";
+     }
+diff --git a/resources/ews/ewsclient/ewspropertyfield.cpp b/resources/ews/ewsclient/ewspropertyfield.cpp
+index 6c8ef48d63..10269d6419 100644
+--- a/resources/ews/ewsclient/ewspropertyfield.cpp
++++ b/resources/ews/ewsclient/ewspropertyfield.cpp
+@@ -423,14 +423,14 @@ bool EwsPropertyField::read(QXmlStreamReader &reader)
+ 
+             if (attrs.hasAttribute("DistinguishedPropertySetId"_L1)) {
+                 auto didText = attrs.value("DistinguishedPropertySetId"_L1);
+-                unsigned i;
+-                for (i = 0; i < sizeof(distinguishedPropSetIdNames) / sizeof(distinguishedPropSetIdNames[0]); ++i) {
+-                    if (didText == distinguishedPropSetIdNames[i]) {
+-                        psDid = static_cast<EwsDistinguishedPropSetId>(i);
++                unsigned didIndex;
++                for (didIndex = 0; didIndex < sizeof(distinguishedPropSetIdNames) / sizeof(distinguishedPropSetIdNames[0]); ++didIndex) {
++                    if (didText == distinguishedPropSetIdNames[didIndex]) {
++                        psDid = static_cast<EwsDistinguishedPropSetId>(didIndex);
+                         break;
+                     }
+                 }
+-                if (i == sizeof(distinguishedPropSetIdNames) / sizeof(distinguishedPropSetIdNames[0])) {
++                if (didIndex == sizeof(distinguishedPropSetIdNames) / sizeof(distinguishedPropSetIdNames[0])) {
+                     qCWarningNC(EWSCLI_LOG)
+                         << QStringLiteral("Error reading property field - error reading %1 attribute.").arg(QStringLiteral("DistinguishedPropertySetId"));
+                     return false;
+diff --git a/resources/ews/ewsclient/ewsrequest.cpp b/resources/ews/ewsclient/ewsrequest.cpp
+index f7d189d5ea..4a5ffc17e1 100644
+--- a/resources/ews/ewsclient/ewsrequest.cpp
++++ b/resources/ews/ewsclient/ewsrequest.cpp
+@@ -138,11 +138,14 @@ void EwsRequest::requestResult(KJob *job)
+         if (ewsLogDir.isValid()) {
+             if (!mResponseData.isEmpty()) {
+                 QTemporaryFile dumpFile(ewsLogDir.path() + QStringLiteral("/ews_xmldump_XXXXXXX.xml"));
+-                dumpFile.open();
+-                dumpFile.setAutoRemove(false);
+-                dumpFile.write(mResponseData);
+-                qCDebug(EWSCLI_PROTO_LOG) << "response dumped to" << dumpFile.fileName();
+-                dumpFile.close();
++                if (dumpFile.open()) {
++                    dumpFile.setAutoRemove(false);
++                    dumpFile.write(mResponseData);
++                    qCDebug(EWSCLI_PROTO_LOG) << "response dumped to" << dumpFile.fileName();
++                    dumpFile.close();
++                } else {
++                    qCWarning(EWSCLI_PROTO_LOG) << "failed to dump response:" << dumpFile.errorString();
++                }
+             } else {
+                 qCDebug(EWSCLI_PROTO_LOG) << "response is empty";
+             }
+@@ -386,17 +389,23 @@ void EwsRequest::dump() const
+     ewsLogDir.setAutoRemove(false);
+     if (ewsLogDir.isValid()) {
+         QTemporaryFile reqDumpFile(ewsLogDir.path() + QStringLiteral("/ews_xmlreqdump_XXXXXXX.xml"));
+-        reqDumpFile.open();
+-        reqDumpFile.setAutoRemove(false);
+-        reqDumpFile.write(mBody.toUtf8());
+-        reqDumpFile.close();
++        if (reqDumpFile.open()) {
++            reqDumpFile.setAutoRemove(false);
++            reqDumpFile.write(mBody.toUtf8());
++            reqDumpFile.close();
++            qCDebug(EWSCLI_LOG) << "request  dumped to" << reqDumpFile.fileName();
++        } else {
++            qCWarning(EWSCLI_LOG) << "failed to dump request:" << reqDumpFile.errorString();
++        }
+         QTemporaryFile resDumpFile(ewsLogDir.path() + QStringLiteral("/ews_xmlresdump_XXXXXXX.xml"));
+-        resDumpFile.open();
+-        resDumpFile.setAutoRemove(false);
+-        resDumpFile.write(mResponseData);
+-        resDumpFile.close();
+-        qCDebug(EWSCLI_LOG) << "request  dumped to" << reqDumpFile.fileName();
+-        qCDebug(EWSCLI_LOG) << "response dumped to" << resDumpFile.fileName();
++        if (resDumpFile.open()) {
++            resDumpFile.setAutoRemove(false);
++            resDumpFile.write(mResponseData);
++            resDumpFile.close();
++            qCDebug(EWSCLI_LOG) << "response dumped to" << resDumpFile.fileName();
++        } else {
++            qCWarning(EWSCLI_LOG) << "failed to dump response:" << resDumpFile.errorString();
++        }
+     } else {
+         qCWarning(EWSCLI_LOG) << "failed to dump request and response";
+     }
+diff --git a/resources/ews/ewsfetchitempayloadjob.cpp b/resources/ews/ewsfetchitempayloadjob.cpp
+index ddfcbca3a7..b3223329a3 100644
+--- a/resources/ews/ewsfetchitempayloadjob.cpp
++++ b/resources/ews/ewsfetchitempayloadjob.cpp
+@@ -85,8 +85,8 @@ void EwsFetchItemPayloadJob::itemFetchFinished(bool success, const QString & /*e
+         return;
+     }
+ 
+-    const EwsGetItemRequest::Response &resp = mChunkedJob.responses()[0];
+-    if (!resp.isSuccess()) {
++    const EwsGetItemRequest::Response &firstResp = mChunkedJob.responses()[0];
++    if (!firstResp.isSuccess()) {
+         qCWarningNC(EWSRES_AGENTIF_LOG) << QStringLiteral("retrieveItems: Item fetch failed.");
+         setErrorText(i18nc("@info:status", "Failed to retrieve items"));
+         emitResult();
+diff --git a/resources/ews/ewsfetchitemsjob.cpp b/resources/ews/ewsfetchitemsjob.cpp
+index 5012eae6dc..fd7d4f48dc 100644
+--- a/resources/ews/ewsfetchitemsjob.cpp
++++ b/resources/ews/ewsfetchitemsjob.cpp
+@@ -339,7 +339,6 @@ void EwsFetchItemsJob::compareItemLists()
+         if (it == itemHash.end()) {
+             Item item(mimeType);
+             item.setParentCollection(mCollection);
+-            auto id = ewsItem[EwsItemFieldItemId].value<EwsId>();
+             item.setRemoteId(id.id());
+             item.setRemoteRevision(id.changeKey());
+             if (!mTagStore->readEwsProperties(item, ewsItem, mTagsSynced)) {
+diff --git a/resources/ews/ewsitemhandler.cpp b/resources/ews/ewsitemhandler.cpp
+index 8113a86626..c34b8417ba 100644
+--- a/resources/ews/ewsitemhandler.cpp
++++ b/resources/ews/ewsitemhandler.cpp
+@@ -33,10 +33,9 @@ EwsItemHandler *EwsItemHandler::itemHandler(EwsItemType type)
+     if (it != handlers->end()) {
+         return it->data();
+     } else {
+-        const HandlerList::const_iterator end(handlerFactories->cend());
+-        for (HandlerList::const_iterator it = handlerFactories->cbegin(); it != end; ++it) {
+-            if (it->type == type) {
+-                EwsItemHandler *handler = it->factory();
++        for (const auto &factory : std::as_const(*handlerFactories)) {
++            if (factory.type == type) {
++                EwsItemHandler *handler = factory.factory();
+                 (*handlers)[type].reset(handler);
+                 return handler;
+             }
+diff --git a/resources/ews/ewsresource.cpp b/resources/ews/ewsresource.cpp
+index 3387968c56..015fe81056 100644
+--- a/resources/ews/ewsresource.cpp
++++ b/resources/ews/ewsresource.cpp
+@@ -1247,7 +1247,10 @@ void EwsResource::specialFoldersFetchFinished(KJob *job)
+             if (mapIt != map.end()) {
+                 qCDebugNC(EWSRES_LOG)
+                     << QStringLiteral("Registering folder %1(%2) as special collection %3").arg(ewsHash(mapIt->remoteId())).arg(mapIt->id()).arg(it->type);
+-                SpecialMailCollections::self()->registerCollection(it->type, *mapIt);
++                if (!SpecialMailCollections::self()->registerCollection(it->type, *mapIt)) {
++                    qCWarningNC(EWSRES_LOG)
++                        << QStringLiteral("Failed to register folder %1 as special collection %2").arg(ewsHash(mapIt->remoteId())).arg(it->type);
++                }
+                 if (!mapIt->hasAttribute<EntityDisplayAttribute>()) {
+                     auto attr = mapIt->attribute<EntityDisplayAttribute>(Collection::AddIfMissing);
+                     attr->setIconName(it->iconName);
+diff --git a/resources/ews/tags/ewsakonaditagssyncjob.cpp b/resources/ews/tags/ewsakonaditagssyncjob.cpp
+index 62292dc466..3b66e2b0dc 100644
+--- a/resources/ews/tags/ewsakonaditagssyncjob.cpp
++++ b/resources/ews/tags/ewsakonaditagssyncjob.cpp
+@@ -42,9 +42,9 @@ void EwsAkonadiTagsSyncJob::tagFetchFinished(KJob *job)
+     Q_ASSERT(tagJob);
+ 
+     if (mTagStore->syncTags(tagJob->tags())) {
+-        auto tagJob = new EwsGlobalTagsWriteJob(mTagStore, mClient, mRootCollection, this);
+-        connect(tagJob, &EwsGlobalTagsWriteJob::result, this, &EwsAkonadiTagsSyncJob::tagWriteFinished);
+-        tagJob->start();
++        auto writeJob = new EwsGlobalTagsWriteJob(mTagStore, mClient, mRootCollection, this);
++        connect(writeJob, &EwsGlobalTagsWriteJob::result, this, &EwsAkonadiTagsSyncJob::tagWriteFinished);
++        writeJob->start();
+     } else {
+         emitResult();
+     }

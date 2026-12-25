@@ -1,0 +1,107 @@
+name: KDE PIM packages
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '43 3 * * *'
+
+permissions:
+  contents: read
+concurrency:
+  group: kde-pim-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: tests/versions
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: vars.PUBLISH_APT == 'true' && github.event_name != 'pull_request'
+        with:
+          ref: apt-state
+          path: previous
+          persist-credentials: false
+      - name: Build and test Debian testing packages
+        run: |
+          mkdir -p out previous
+          docker run --rm --pull always -v "$PWD:/project:ro" -v "$PWD/out:/out" \
+            -v "$PWD/previous:/previous:ro" debian:testing bash -ec '
+              /project/scripts/prepare
+              /project/scripts/bundle /out /previous
+              apt-get -s --no-install-recommends install korganizer /out/pool/*/*/*.deb
+            '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tested-packages
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+  sign:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.PUBLISH_APT == 'true'
+    environment: apt-signing
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: tested-packages
+          path: out
+      - run: sudo apt-get update && sudo apt-get install -y apt-utils dpkg-dev
+      - name: Sign the tested packages
+        env:
+          APT_KEY_FINGERPRINT: ${{ vars.APT_KEY_FINGERPRINT }}
+          ARCHIVE_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          export GNUPGHOME
+          GNUPGHOME=$(mktemp -d)
+          trap 'gpgconf --kill gpg-agent; rm -rf -- "$GNUPGHOME"' EXIT
+          printf '%s\n' "$ARCHIVE_SIGNING_KEY" | gpg --batch --import
+          unset ARCHIVE_SIGNING_KEY
+          scripts/archive out site
+      - name: Check the signed repository with APT
+        run: |
+          docker run --rm -v "$PWD:/project:ro" -v "$PWD/site:/archive:ro" \
+            debian:testing bash -ec '/project/scripts/check-archive && /project/tests/pin'
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf
+        with:
+          path: site
+  publish:
+    needs: sign
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: apt-state
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: tested-packages
+          path: incoming
+      - name: Preserve previously tested bytes for the next run
+        run: |
+          cp -r incoming/{pool,recipes} .
+          git add pool recipes
+          if ! git diff --cached --quiet; then
+            git config user.name github-actions[bot]
+            git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+            git commit -m "Keep packages for $GITHUB_SHA"
+            git push origin HEAD:apt-state
+          fi
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346

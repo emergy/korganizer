@@ -1,0 +1,17 @@
+#!/bin/bash
+set -euo pipefail
+export LC_ALL=C
+case "${1:?}" in
+    calendarsupport) package=libkpim6calendarsupport6 ;;
+    kcalutils) package=libkpim6calendarutils6 ;;
+    kdepim-runtime) package=kdepim-runtime ;;
+    *) exit 2 ;;
+esac
+binary=$(apt-cache policy "$package" | awk '$1 == "Candidate:" {print $2}')
+dpkg --validate-version "$binary"
+source=$(apt-cache show "$package=$binary" | sed -n 's/^Source: [^ ]* (\(.*\))$/\1/p' | sort -u)
+source=${source:-$binary}
+dpkg --validate-version "$source"
+revision=$(cat "$(dirname "$0")/../revision")
+[[ $revision =~ ^[1-9][0-9]*$ ]]
+printf '%s %s\n' "$source" "${binary}+0meetings$revision"

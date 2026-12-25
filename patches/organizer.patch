@@ -1,0 +1,223 @@
+Description: Show the available organizer regardless of the attendee list
+Forwarded: no
+
+--- a/src/incidenceformatter.cpp
++++ b/src/incidenceformatter.cpp
+@@ -341,8 +341,7 @@
+ [[nodiscard]] static QVariantHash displayViewFormatOrganizer(const Incidence::Ptr &incidence)
+ {
+     // Add organizer link
+-    const int attendeeCount = incidence->attendees().count();
+-    if (attendeeCount > 1 || (attendeeCount == 1 && !attendeeIsOrganizer(incidence, incidence->attendees().at(0)))) {
++    if (!incidence->organizer().isEmpty()) {
+         const IncidenceNameAndUid s = searchNameAndUid(incidence->organizer().email(), incidence->organizer().name(), QString());
+         return displayViewFormatPerson(incidence->organizer().email(), s.name, s.uid, QStringLiteral("meeting-organizer"));
+     }
+@@ -2584,9 +2583,9 @@
+         personString += QLatin1StringView(R"(<img valign="top" src=")") + iconPath + QLatin1StringView("\">") + QLatin1StringView("&nbsp;");
+     }
+     if (status != Attendee::None) {
+-        personString += i18nc("attendee name (attendee status)", "%1 (%2)", printName.isEmpty() ? email : printName, Stringify::attendeeStatus(status));
++        personString += i18nc("attendee name (attendee status)", "%1 (%2)", (printName.isEmpty() ? email : printName).toHtmlEscaped(), Stringify::attendeeStatus(status));
+     } else {
+-        personString += i18n("%1", printName.isEmpty() ? email : printName);
++        personString += i18n("%1", (printName.isEmpty() ? email : printName).toHtmlEscaped());
+     }
+     return personString;
+ }
+@@ -2605,7 +2604,7 @@
+     if (!iconPath.isEmpty()) {
+         personString += QLatin1StringView(R"(<img valign="top" src=")") + iconPath + QLatin1StringView("\">") + QLatin1StringView("&nbsp;");
+     }
+-    personString += (printName.isEmpty() ? email : printName);
++    personString += (printName.isEmpty() ? email : printName).toHtmlEscaped();
+     return personString;
+ }
+ 
+@@ -2653,7 +2652,7 @@
+ 
+     // Add organizer link
+     const int attendeeCount = incidence->attendees().count();
+-    if (attendeeCount > 1 || (attendeeCount == 1 && !attendeeIsOrganizer(incidence, incidence->attendees().at(0)))) {
++    if (!incidence->organizer().isEmpty()) {
+         tmpStr += QLatin1StringView("<i>") + i18n("Organizer:") + QLatin1StringView("</i>") + QLatin1StringView("<br>");
+         tmpStr += QLatin1StringView("&nbsp;&nbsp;") + tooltipFormatOrganizer(incidence->organizer().email(), incidence->organizer().name());
+     }
+--- a/autotests/testincidenceformatter.h
++++ b/autotests/testincidenceformatter.h
+@@ -26,6 +26,7 @@
+ private Q_SLOTS:
+     void initTestCase();
+ 
++    void testMeetingOrganizer();
+     void testRecurrenceString();
+ 
+     void testErrorTemplate();
+--- a/autotests/testincidenceformatter.cpp
++++ b/autotests/testincidenceformatter.cpp
+@@ -65,6 +65,25 @@
+     btnFg = palette.color(QPalette::ButtonText).name();
+     palette.setCurrentColorGroup(QPalette::Active);
+     btnHl = palette.shadow().color().name();
++}
++
++void IncidenceFormatterTest::testMeetingOrganizer()
++{
++    auto event = Event::Ptr::create();
++    event->setDtStart(QDateTime(QDate(2026, 1, 5), QTime(12, 0), QTimeZone::utc()));
++    event->setDtEnd(event->dtStart().addSecs(3600));
++    const auto card = [&] { return IncidenceFormatter::extensiveDisplayStr(QString(), event, event->dtStart().date()); };
++    const auto tip = [&] { return IncidenceFormatter::toolTipStr(QString(), event, event->dtStart().date()); };
++    QVERIFY(!card().contains(i18n("Organizer:")));
++    QVERIFY(!tip().contains(i18n("Organizer:")));
++    event->setOrganizer(Person(u"Meeting Host"_s, u"host@example.org"_s));
++    QVERIFY(card().contains(u"Meeting Host"_s));
++    QVERIFY(tip().contains(u"Meeting Host"_s));
++    event->addAttendee(Attendee(u"Guest"_s, u"guest@example.org"_s));
++    QVERIFY(card().contains(u"Guest"_s));
++    QVERIFY(tip().contains(u"Guest"_s));
++    event->setOrganizer(Person(u"Host <tag>"_s, u"host@example.org"_s));
++    QVERIFY(!tip().contains(u"<tag>"_s));
+ }
+ 
+ void IncidenceFormatterTest::testRecurrenceString()
+--- a/autotests/data/event-1.html
++++ b/autotests/data/event-1.html
+@@ -62,6 +62,17 @@
+ <!-- Description -->
+ <!-- Alarms -->
+ <!-- Organizer -->
++      <tr>
++        <th valign="top">Organizer:</th>
++        <td>
++          <img src="file:meeting-organizer" align="top" height="16" width="16" alt="meeting-organizer" title="" />
++          <a href="mailto:reinhold@kainhofer.com" title="reinhold@kainhofer.com">Reinhold Kainhofer
++    </a>
++          <a href="mailto:Reinhold Kainhofer %3Creinhold@kainhofer.com%3E">
++            <img src="file:mail-message-new" align="top" height="16" width="16" alt="Send email" title="Send email" />
++          </a>
++        </td>
++      </tr>
+ <!-- Attendees - Chair -->
+ <!-- Attendees - Required Participants -->
+ <!-- Attendees - Optional Participants -->
+--- a/autotests/data/event-exception-thisandfuture.html
++++ b/autotests/data/event-exception-thisandfuture.html
+@@ -61,6 +61,17 @@
+ <!-- Description -->
+ <!-- Alarms -->
+ <!-- Organizer -->
++      <tr>
++        <th valign="top">Organizer:</th>
++        <td>
++          <img src="file:meeting-organizer" align="top" height="16" width="16" alt="meeting-organizer" title="" />
++          <a href="mailto:reinhold@kainhofer.com" title="reinhold@kainhofer.com">Reinhold Kainhofer
++    </a>
++          <a href="mailto:Reinhold Kainhofer %3Creinhold@kainhofer.com%3E">
++            <img src="file:mail-message-new" align="top" height="16" width="16" alt="Send email" title="Send email" />
++          </a>
++        </td>
++      </tr>
+ <!-- Attendees - Chair -->
+ <!-- Attendees - Required Participants -->
+ <!-- Attendees - Optional Participants -->
+--- a/autotests/data/event-exception-single.html
++++ b/autotests/data/event-exception-single.html
+@@ -61,6 +61,17 @@
+ <!-- Description -->
+ <!-- Alarms -->
+ <!-- Organizer -->
++      <tr>
++        <th valign="top">Organizer:</th>
++        <td>
++          <img src="file:meeting-organizer" align="top" height="16" width="16" alt="meeting-organizer" title="" />
++          <a href="mailto:reinhold@kainhofer.com" title="reinhold@kainhofer.com">Reinhold Kainhofer
++    </a>
++          <a href="mailto:Reinhold Kainhofer %3Creinhold@kainhofer.com%3E">
++            <img src="file:mail-message-new" align="top" height="16" width="16" alt="Send email" title="Send email" />
++          </a>
++        </td>
++      </tr>
+ <!-- Attendees - Chair -->
+ <!-- Attendees - Required Participants -->
+ <!-- Attendees - Optional Participants -->
+--- a/autotests/data/event-allday-multiday.html
++++ b/autotests/data/event-allday-multiday.html
+@@ -53,6 +53,17 @@
+ <!-- Description -->
+ <!-- Alarms -->
+ <!-- Organizer -->
++      <tr>
++        <th valign="top">Organizer:</th>
++        <td>
++          <img src="file:meeting-organizer" align="top" height="16" width="16" alt="meeting-organizer" title="" />
++          <a href="mailto:reinhold@kainhofer.com" title="reinhold@kainhofer.com">Reinhold Kainhofer
++    </a>
++          <a href="mailto:Reinhold Kainhofer %3Creinhold@kainhofer.com%3E">
++            <img src="file:mail-message-new" align="top" height="16" width="16" alt="Send email" title="Send email" />
++          </a>
++        </td>
++      </tr>
+ <!-- Attendees - Chair -->
+ <!-- Attendees - Required Participants -->
+ <!-- Attendees - Optional Participants -->
+--- a/autotests/data/event-allday.html
++++ b/autotests/data/event-allday.html
+@@ -53,6 +53,17 @@
+ <!-- Description -->
+ <!-- Alarms -->
+ <!-- Organizer -->
++      <tr>
++        <th valign="top">Organizer:</th>
++        <td>
++          <img src="file:meeting-organizer" align="top" height="16" width="16" alt="meeting-organizer" title="" />
++          <a href="mailto:reinhold@kainhofer.com" title="reinhold@kainhofer.com">Reinhold Kainhofer
++    </a>
++          <a href="mailto:Reinhold Kainhofer %3Creinhold@kainhofer.com%3E">
++            <img src="file:mail-message-new" align="top" height="16" width="16" alt="Send email" title="Send email" />
++          </a>
++        </td>
++      </tr>
+ <!-- Attendees - Chair -->
+ <!-- Attendees - Required Participants -->
+ <!-- Attendees - Optional Participants -->
+--- a/autotests/data/event-multiday.html
++++ b/autotests/data/event-multiday.html
+@@ -58,6 +58,17 @@
+ <!-- Description -->
+ <!-- Alarms -->
+ <!-- Organizer -->
++      <tr>
++        <th valign="top">Organizer:</th>
++        <td>
++          <img src="file:meeting-organizer" align="top" height="16" width="16" alt="meeting-organizer" title="" />
++          <a href="mailto:reinhold@kainhofer.com" title="reinhold@kainhofer.com">Reinhold Kainhofer
++    </a>
++          <a href="mailto:Reinhold Kainhofer %3Creinhold@kainhofer.com%3E">
++            <img src="file:mail-message-new" align="top" height="16" width="16" alt="Send email" title="Send email" />
++          </a>
++        </td>
++      </tr>
+ <!-- Attendees - Chair -->
+ <!-- Attendees - Required Participants -->
+ <!-- Attendees - Optional Participants -->
+--- a/autotests/data/todo-2.html
++++ b/autotests/data/todo-2.html
+@@ -45,6 +45,17 @@
+ <!-- Comments -->
+ <!-- Reminders -->
+ <!-- Organizer -->
++      <tr>
++        <th valign="top">Organizer:</th>
++        <td>
++          <img src="file:meeting-organizer" align="top" height="16" width="16" alt="meeting-organizer" title="" />
++          <a href="mailto:gjDitchfield@acm.org" title="gjDitchfield@acm.org">Stable
++    </a>
++          <a href="mailto:Stable %3CgjDitchfield@acm.org%3E">
++            <img src="file:mail-message-new" align="top" height="16" width="16" alt="Send email" title="Send email" />
++          </a>
++        </td>
++      </tr>
+ <!-- Attendees - Chair -->
+ <!-- Attendees - Required Participants -->
+ <!-- Attendees - Optional Participants -->

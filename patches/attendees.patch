@@ -1,0 +1,236 @@
+Description: Fill missing calendar participants from EWS GetItem
+Forwarded: no
+
+--- /dev/null
++++ b/resources/ews/ewsclient/ewsmeeting.h
+@@ -0,0 +1,64 @@
++// SPDX-License-Identifier: LGPL-2.0-or-later
++#pragma once
++
++#include "ewsattendee.h"
++#include "ewsitem.h"
++#include "ewsmailbox.h"
++#include <KCalendarCore/Incidence>
++#include <QSet>
++
++inline QList<EwsPropertyField> ewsMeetingFields()
++{
++    return {EwsPropertyField(QStringLiteral("calendar:Organizer")),
++            EwsPropertyField(QStringLiteral("calendar:RequiredAttendees")),
++            EwsPropertyField(QStringLiteral("calendar:OptionalAttendees"))};
++}
++
++inline KCalendarCore::Attendee::PartStat ewsParticipation(EwsEventResponseType response)
++{
++    using KCalendarCore::Attendee;
++    switch (response) {
++    case EwsEventResponseAccept:
++        return Attendee::Accepted;
++    case EwsEventResponseDecline:
++        return Attendee::Declined;
++    case EwsEventResponseTentative:
++        return Attendee::Tentative;
++    case EwsEventResponseNotReceived:
++        return Attendee::NeedsAction;
++    default:
++        return Attendee::None;
++    }
++}
++
++inline void ewsCompleteMeeting(const EwsItem &item, KCalendarCore::Incidence &event)
++{
++    using namespace KCalendarCore;
++    const auto host = item[EwsItemFieldOrganizer].value<EwsMailbox>();
++    if (event.organizer().isEmpty() && host.isValid() && host.email().contains(u'@')) {
++        event.setOrganizer(Person(host.name(), host.email().trimmed()));
++    }
++
++    // Keep the iCalendar entries, including delegation, RSVP and custom fields.
++    QSet<QString> seen{event.organizer().email().trimmed().toCaseFolded()};
++    const auto existing = event.attendees();
++    for (const auto &attendee : existing) {
++        seen.insert(attendee.email().trimmed().toCaseFolded());
++    }
++    const auto append = [&](EwsItemFields field, Attendee::Role role) {
++        const auto guests = item[field].value<EwsAttendee::List>();
++        for (const auto &guest : guests) {
++            const auto &mailbox = guest.mailbox();
++            const auto email = mailbox.email().trimmed();
++            const auto key = email.toCaseFolded();
++            if (!guest.isValid() || !mailbox.isValid() || guest.response() == EwsEventResponseOrganizer
++                || !email.contains(u'@') || seen.contains(key)) {
++                continue;
++            }
++            seen.insert(key);
++            event.addAttendee(Attendee(mailbox.name(), email, false, ewsParticipation(guest.response()), role));
++        }
++    };
++    append(EwsItemFieldRequiredAttendees, Attendee::ReqParticipant);
++    append(EwsItemFieldOptionalAttendees, Attendee::OptParticipant);
++}
+--- a/resources/ews/calendar/ewscalendarhandler.cpp
++++ b/resources/ews/calendar/ewscalendarhandler.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "ewscreatecalendarjob.h"
+ #include "ewsfetchcalendardetailjob.h"
++#include "ewsmeeting.h"
+ #include "ewsmodifycalendarjob.h"
+ #include "ewsresource_debug.h"
+ 
+@@ -56,7 +57,9 @@
+ QList<EwsPropertyField> EwsCalendarHandler::payloadProperties()
+ {
+     // Needed for the exclusions of a series, see ewsPrepareForStorage().
+-    return {EwsPropertyField(QStringLiteral("calendar:ModifiedOccurrences")), EwsPropertyField(QStringLiteral("calendar:DeletedOccurrences"))};
++    auto properties = ewsMeetingFields();
++    properties << EwsPropertyField(QStringLiteral("calendar:ModifiedOccurrences")) << EwsPropertyField(QStringLiteral("calendar:DeletedOccurrences"));
++    return properties;
+ }
+ 
+ EwsModifyItemJob *EwsCalendarHandler::modifyItemJob(EwsClient &client, const QList<Akonadi::Item> &items, const QSet<QByteArray> &parts, QObject *parent)
+--- a/resources/ews/calendar/ewsfetchcalendardetailjob.cpp
++++ b/resources/ews/calendar/ewsfetchcalendardetailjob.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include "ewsgetitemrequest.h"
+ #include "ewsitemshape.h"
++#include "ewsmeeting.h"
+ #include "ewsoccurrenceexclusions.h"
+ #include "ewsresource_debug.h"
+ 
+@@ -74,6 +75,9 @@
+     shape << EwsPropertyField(QStringLiteral("item:Body"));
+     //    shape << EwsPropertyField(QStringLiteral("item:Culture"));
+     shape << EwsPropertyField(QStringLiteral("item:MimeContent"));
++    for (const auto &field : ewsMeetingFields()) {
++        shape << field;
++    }
+     shape << EwsPropertyField(QStringLiteral("item:Subject"));
+     //    shape << EwsPropertyField(QStringLiteral("calendar:TimeZone"));
+     mRequest->setItemShape(shape);
+@@ -114,6 +118,7 @@
+ 
+     // A cancelled occurrence leaves an empty slot that only the master can be
+     // stopped from generating; a moved one is delivered as an item of its own.
++    ewsCompleteMeeting(item, *incidence);
+     ewsPrepareForStorage(item, picked);
+ 
+     return picked;
+@@ -173,6 +178,9 @@
+     //        shape << EwsPropertyField(QStringLiteral("item:Attachments"));
+     shape << EwsPropertyField(QStringLiteral("item:Body"));
+     shape << EwsPropertyField(QStringLiteral("item:MimeContent"));
++    for (const auto &field : ewsMeetingFields()) {
++        shape << field;
++    }
+     //        shape << EwsPropertyField(QStringLiteral("calendar:TimeZone"));
+     //        shape << EwsPropertyField(QStringLiteral("item:Culture"));
+     req->setItemShape(shape);
+@@ -251,6 +259,7 @@
+ 
+         KCalendarCore::Incidence::Ptr incidence(occurrenceEvent);
+         incidence->clearRecurrence();
++        ewsCompleteMeeting(ewsItem, *incidence);
+ 
+         QDateTime dt(incidence->dtStart());
+         if (dt.isValid()) {
+--- a/resources/ews/test/unittests/CMakeLists.txt
++++ b/resources/ews/test/unittests/CMakeLists.txt
+@@ -57,6 +57,9 @@
+ 
+ # The last test needs the client library and KCalendarCore only, so it is built
+ # while the ones above are not.
++akonadi_ews_add_ut(ewsattendees_ut)
++target_link_libraries(ewsattendees_ut KF6::CalendarCore)
++
+ akonadi_ews_add_ut(ewsoccurrenceexclusions_ut)
+ target_link_libraries(ewsoccurrenceexclusions_ut KF6::CalendarCore)
+ 
+--- a/resources/ews/CMakeLists.txt
++++ b/resources/ews/CMakeLists.txt
+@@ -200,7 +200,7 @@
+ 
+ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/ewsresource.desktop.cmake ${CMAKE_CURRENT_BINARY_DIR}/ewsresource.desktop)
+ 
+-if(BUILD_TESTING)
++if(BUILD_TESTING OR DEFINED ENV{EWS_MEETING_TESTS})
+     add_subdirectory(test)
+ endif()
+ 
+--- /dev/null
++++ b/resources/ews/test/unittests/ewsattendees_ut.cpp
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: LGPL-2.0-or-later
++#include "ewsmeeting.h"
++#include <KCalendarCore/Event>
++#include <KCalendarCore/ICalFormat>
++#include <QTest>
++#include <QXmlStreamReader>
++
++using namespace KCalendarCore;
++using namespace Qt::Literals::StringLiterals;
++
++class MeetingTest : public QObject
++{
++    Q_OBJECT
++private Q_SLOTS:
++    void importPeople();
++    void emptyFields();
++};
++
++void MeetingTest::importPeople()
++{
++    QXmlStreamReader reader(QByteArrayLiteral(R"xml(
++<CalendarItem xmlns="http://schemas.microsoft.com/exchange/services/2006/types">
++  <ItemId Id="test" ChangeKey="1"/>
++  <Organizer><Mailbox><Name>Host</Name><EmailAddress>host@example.org</EmailAddress></Mailbox></Organizer>
++  <RequiredAttendees>
++<Attendee><Mailbox><EmailAddress>HOST@example.org</EmailAddress></Mailbox></Attendee>
++<Attendee><Mailbox><Name>First</Name><EmailAddress>a@example.org</EmailAddress></Mailbox><ResponseType>Accept</ResponseType></Attendee>
++<Attendee><Mailbox><EmailAddress>/O=EXAMPLE/CN=LOCAL</EmailAddress></Mailbox></Attendee>
++  </RequiredAttendees>
++  <OptionalAttendees>
++<Attendee><Mailbox><EmailAddress>A@example.org</EmailAddress></Mailbox></Attendee>
++<Attendee><Mailbox><EmailAddress>b@example.org</EmailAddress></Mailbox><ResponseType>Tentative</ResponseType></Attendee>
++  </OptionalAttendees>
++</CalendarItem>)xml"));
++    QVERIFY(reader.readNextStartElement());
++    const EwsItem item(reader);
++    QVERIFY(item.isValid());
++    auto event = Event::Ptr::create();
++    event->setDtStart(QDateTime(QDate(2026, 1, 5), QTime(12, 0), QTimeZone::utc()));
++    ewsCompleteMeeting(item, *event);
++    ewsCompleteMeeting(item, *event);
++    QCOMPARE(event->organizer().email(), u"host@example.org"_s);
++    QCOMPARE(event->attendeeCount(), 2);
++    QCOMPARE(event->attendees().first().name(), u"First"_s);
++    QCOMPARE(event->attendees().first().role(), Attendee::ReqParticipant);
++    QCOMPARE(event->attendees().first().status(), Attendee::Accepted);
++    QCOMPARE(event->attendees().last().role(), Attendee::OptParticipant);
++    QCOMPARE(event->attendees().last().status(), Attendee::Tentative);
++    ICalFormat format;
++    const auto saved = format.toICalString(event);
++    QVERIFY(saved.contains(u"b@example.org"_s));
++    QVERIFY(saved.contains(u"OPT-PARTICIPANT"_s));
++
++    Event existing;
++    existing.setOrganizer(Person(u"Original"_s, u"host@example.org"_s));
++    existing.addAttendee(Attendee(u"Original guest"_s, u"A@example.org"_s, true, Attendee::Declined));
++    ewsCompleteMeeting(item, existing);
++    QCOMPARE(existing.attendeeCount(), 2);
++    QCOMPARE(existing.attendees().first().status(), Attendee::Declined);
++    QVERIFY(existing.attendees().first().RSVP());
++    QCOMPARE(existing.organizer().name(), u"Original"_s);
++}
++
++void MeetingTest::emptyFields()
++{
++    Event event;
++    ewsCompleteMeeting(EwsItem(), event);
++    QVERIFY(event.organizer().isEmpty());
++    QCOMPARE(event.attendeeCount(), 0);
++}
++
++QTEST_GUILESS_MAIN(MeetingTest)
++#include "ewsattendees_ut.moc"

@@ -1,0 +1,20 @@
+#!/bin/bash
+# Запускать после проверки архива внутри чистого контейнера.
+set -euo pipefail
+export LC_ALL=C
+cd "$(dirname "$0")/.."
+dir=$(mktemp -d)
+cat > "$dir/kdepim-runtime-ews-local" <<'PIN'
+Package: kdepim-runtime
+Pin: version 4:26.0*
+Pin-Priority: -1
+PIN
+candidate() {
+    apt-cache -o Dir::Etc::preferencesparts="$dir" policy kdepim-runtime | awk '$1=="Candidate:" {print $2}'
+}
+version=$(apt-cache policy kdepim-runtime | awk '$1=="Candidate:" {print $2}')
+if [[ $version == 4:26.08.*+0meetings* ]]; then
+    test "$(candidate)" != "$version"
+    cp packaging/00-korganizer-meetings "$dir/"
+    test "$(candidate)" = "$version"
+fi

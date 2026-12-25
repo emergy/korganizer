@@ -1,0 +1,359 @@
+From 873ace679b0b71c253dcf48a0290b27ff46e8926 Mon Sep 17 00:00:00 2001
+From: Stefan Huber <shuber@sthu.org>
+Date: Tue, 24 Nov 2026 19:25:41 +0100
+Subject: [PATCH] EWS: Parse all streaming notifications that arrive together
+
+The server sends each streaming notification as a separate SOAP
+document over the open connection. The resource parsed the received
+data once none had arrived for 250 ms, read only the first document,
+and discarded the rest of the data. So a second document that arrived
+within 250 ms was lost, and a document that arrived with a pause of
+more than 250 ms in it failed to parse, which made the resource
+reconnect and lose that notification as well.
+
+Parse every complete document as soon as it has arrived, and keep an
+incomplete one until the rest of it arrives. The end of a document is
+the end of its root element, so the timer is no longer needed.
+
+(cherry picked from commit 90ec0118a20d0fd7abe5f65a4d411e17d7502d53)
+---
+ .../ewsgetstreamingeventsrequest.cpp          | 113 +++++++++++-----
+ .../ewsclient/ewsgetstreamingeventsrequest.h  |  11 +-
+ resources/ews/ewsclient/ewsrequest.cpp        |   2 +-
+ .../ewsgetstreamingeventsrequest_ut.cpp       | 128 ++++++++++++++++++
+ 4 files changed, 211 insertions(+), 43 deletions(-)
+
+diff --git a/resources/ews/ewsclient/ewsgetstreamingeventsrequest.cpp b/resources/ews/ewsclient/ewsgetstreamingeventsrequest.cpp
+index 1db2163e2..29c0b57c2 100644
+--- a/resources/ews/ewsclient/ewsgetstreamingeventsrequest.cpp
++++ b/resources/ews/ewsclient/ewsgetstreamingeventsrequest.cpp
+@@ -8,22 +8,17 @@
+ 
+ #include <QTemporaryFile>
+ 
++#include <cctype>
++
+ #include "ewsclient_debug.h"
+ 
+ using namespace std::chrono_literals;
+ using namespace Qt::Literals::StringLiterals;
+ 
+-static constexpr auto respChunkTimeout = 250ms;
+-
+ EwsGetStreamingEventsRequest::EwsGetStreamingEventsRequest(EwsClient &client, QObject *parent)
+     : EwsEventRequestBase(client, QStringLiteral("GetStreamingEvents"), parent)
+     , mTimeout(30min)
+-    , mRespTimer(this)
+ {
+-    mRespTimer.setInterval(respChunkTimeout);
+-    connect(&mRespTimer, &QTimer::timeout, this, &EwsGetStreamingEventsRequest::requestDataTimeout);
+-    // The final data is parsed when the request finishes.
+-    connect(this, &KJob::result, &mRespTimer, &QTimer::stop);
+ }
+ 
+ EwsGetStreamingEventsRequest::~EwsGetStreamingEventsRequest() = default;
+@@ -64,45 +59,89 @@ void EwsGetStreamingEventsRequest::start()
+ void EwsGetStreamingEventsRequest::requestDataReceived()
+ {
+     /* The server keeps the connection open and sends each notification as a
+-     * separate SOAP document. Parse the data once no more has arrived for a
+-     * short while, which means that the current document is complete. */
+-    mRespTimer.start();
++     * separate SOAP document. Data may arrive in arbitrary pieces: parse every
++     * document that is complete, and keep the incomplete rest for later. */
++    bool parsed = false;
++    while (true) {
++        // An XML declaration must be at the start of a document.
++        qsizetype start = 0;
++        while (start < mResponseData.size() && std::isspace(static_cast<unsigned char>(mResponseData.at(start)))) {
++            ++start;
++        }
++        mResponseData.remove(0, start);
++        if (mResponseData.isEmpty()) {
++            break;
++        }
++
++        const qsizetype size = completeDocumentSize();
++        if (size == 0) {
++            break;
++        }
++
++        // On malformed XML, parse all data to fail with the parser's error.
++        const QByteArray document = size > 0 ? mResponseData.left(size) : mResponseData;
++        dumpDocument(document);
++        QXmlStreamReader reader(document);
++        if (!readResponse(reader)) {
++            const auto jobs{subjobs()};
++            for (KJob *job : jobs) {
++                removeSubjob(job);
++                job->kill();
++            }
++            emitResult();
++            return;
++        }
++        mResponseData.remove(0, document.size());
++        mResponseDataParsed = true;
++        parsed = true;
++    }
++
++    if (parsed) {
++        Q_EMIT eventsReceived(this);
++    }
+ }
+ 
+-void EwsGetStreamingEventsRequest::requestDataTimeout()
++qsizetype EwsGetStreamingEventsRequest::completeDocumentSize() const
+ {
+-    if (mResponseData.isEmpty()) {
+-        return;
+-    }
+-    if (EWSCLI_PROTO_LOG().isDebugEnabled()) {
+-        ewsLogDir.setAutoRemove(false);
+-        if (ewsLogDir.isValid()) {
+-            QTemporaryFile dumpFile(ewsLogDir.path() + QStringLiteral("/ews_xmldump_XXXXXXX.xml"));
+-            if (dumpFile.open()) {
+-                dumpFile.setAutoRemove(false);
+-                dumpFile.write(mResponseData);
+-                qCDebug(EWSCLI_PROTO_LOG) << "response dumped to" << dumpFile.fileName();
+-                dumpFile.close();
+-            } else {
+-                qCWarning(EWSCLI_PROTO_LOG) << "failed to dump response:" << dumpFile.errorString();
++    /* Find the end of the root element. The reader counts characters, so
++     * parse the decoded text and convert the offset back to bytes. */
++    const QString text = QString::fromUtf8(mResponseData);
++    QXmlStreamReader reader(text);
++    int depth = 0;
++    while (!reader.atEnd()) {
++        switch (reader.readNext()) {
++        case QXmlStreamReader::StartElement:
++            ++depth;
++            break;
++        case QXmlStreamReader::EndElement:
++            if (--depth == 0) {
++                return QStringView(text).left(reader.characterOffset()).toUtf8().size();
+             }
++            break;
++        default:
++            break;
+         }
+     }
++    return reader.error() == QXmlStreamReader::PrematureEndOfDocumentError ? 0 : -1;
++}
+ 
+-    QXmlStreamReader reader(mResponseData);
+-    if (!readResponse(reader)) {
+-        const auto jobs{subjobs()};
+-        for (KJob *job : jobs) {
+-            removeSubjob(job);
+-            job->kill();
++void EwsGetStreamingEventsRequest::dumpDocument(const QByteArray &document) const
++{
++    if (!EWSCLI_PROTO_LOG().isDebugEnabled()) {
++        return;
++    }
++    ewsLogDir.setAutoRemove(false);
++    if (ewsLogDir.isValid()) {
++        QTemporaryFile dumpFile(ewsLogDir.path() + QStringLiteral("/ews_xmldump_XXXXXXX.xml"));
++        if (dumpFile.open()) {
++            dumpFile.setAutoRemove(false);
++            dumpFile.write(document);
++            qCDebug(EWSCLI_PROTO_LOG) << "response dumped to" << dumpFile.fileName();
++            dumpFile.close();
++        } else {
++            qCWarning(EWSCLI_PROTO_LOG) << "failed to dump response:" << dumpFile.errorString();
+         }
+-        emitResult();
+-    } else {
+-        mResponseDataParsed = true;
+-        Q_EMIT eventsReceived(this);
+     }
+-
+-    mResponseData.clear();
+ }
+ 
+ void EwsGetStreamingEventsRequest::eventsProcessed(const Response &resp)
+diff --git a/resources/ews/ewsclient/ewsgetstreamingeventsrequest.h b/resources/ews/ewsclient/ewsgetstreamingeventsrequest.h
+index 022aa7e40..ec39ba1f9 100644
+--- a/resources/ews/ewsclient/ewsgetstreamingeventsrequest.h
++++ b/resources/ews/ewsclient/ewsgetstreamingeventsrequest.h
+@@ -6,9 +6,6 @@
+ 
+ #pragma once
+ 
+-#include <QSharedPointer>
+-#include <QTimer>
+-
+ #include "ewseventrequestbase.h"
+ #include "ewsid.h"
+ #include "ewstypes.h"
+@@ -32,10 +29,14 @@ public Q_SLOTS:
+     void eventsReceived(KJob *job);
+ protected Q_SLOTS:
+     void requestDataReceived() override;
+-    void requestDataTimeout();
+ 
+ protected:
+     // EWS expects the connection timeout in minutes, between 1 and 30.
+     std::chrono::minutes mTimeout;
+-    QTimer mRespTimer;
++
++private:
++    /// Returns the size in bytes of the first complete SOAP document in mResponseData, 0 if
++    /// none is complete yet, or -1 if the data is not well-formed XML.
++    qsizetype completeDocumentSize() const;
++    void dumpDocument(const QByteArray &document) const;
+ };
+diff --git a/resources/ews/ewsclient/ewsrequest.cpp b/resources/ews/ewsclient/ewsrequest.cpp
+index 4a5ffc17e..e95fce16b 100644
+--- a/resources/ews/ewsclient/ewsrequest.cpp
++++ b/resources/ews/ewsclient/ewsrequest.cpp
+@@ -167,7 +167,7 @@ void EwsRequest::requestResult(KJob *job)
+     else if ((resp >= 300) && (resp != 500)) {
+         setErrorMsg(QStringLiteral("Failed to process EWS request - HTTP code %1").arg(resp));
+         setError(resp);
+-    } else if (mResponseData.isEmpty() && mResponseDataParsed) {
++    } else if (mResponseData.trimmed().isEmpty() && mResponseDataParsed) {
+         /* The response has been parsed completely while it arrived, and the server closed
+          * it without sending anything more. This is the normal end of a streaming response. */
+     } else {
+diff --git a/resources/ews/test/unittests/ewsgetstreamingeventsrequest_ut.cpp b/resources/ews/test/unittests/ewsgetstreamingeventsrequest_ut.cpp
+index 65327d55b..503c5b520 100644
+--- a/resources/ews/test/unittests/ewsgetstreamingeventsrequest_ut.cpp
++++ b/resources/ews/test/unittests/ewsgetstreamingeventsrequest_ut.cpp
+@@ -100,8 +100,136 @@ class UtEwsGetStreamingEventsRequest : public QObject
+ private Q_SLOTS:
+     void eventsWhileConnectionOpen();
+     void endWithoutFinalDocument();
++    void twoDocumentsInOneChunk();
++    void documentSplitByPause();
++    void documentSplitInCharacter();
++
++private:
++    std::unique_ptr<EwsGetStreamingEventsRequest> startRequest(StreamingServer &server, EwsClient &client);
+ };
+ 
++std::unique_ptr<EwsGetStreamingEventsRequest> UtEwsGetStreamingEventsRequest::startRequest(StreamingServer &server, EwsClient &client)
++{
++    client.setUrl(server.url());
++    // A finished job deletes itself, but the tests still use the request.
++    std::unique_ptr<EwsGetStreamingEventsRequest> req(new EwsGetStreamingEventsRequest(client, nullptr));
++    req->setAutoDelete(false);
++    req->setSubscriptionId(u"sub1"_s);
++    req->start();
++    if (!QTest::qWaitFor([&server]() {
++            return server.requestData.contains("</soap:Envelope>");
++        })) {
++        return nullptr;
++    }
++    server.writeResponseHeader();
++    return req;
++}
++
++namespace
++{
++QByteArray notification(const QByteArray &itemId, const QByteArray &folderId)
++{
++    return R"(<m:Notifications><m:Notification>)"
++           R"(<t:SubscriptionId>sub1</t:SubscriptionId>)"
++           R"(<t:ModifiedEvent>)"
++           R"(<t:TimeStamp>2026-11-19T10:00:00Z</t:TimeStamp>)"
++           R"(<t:ItemId Id=")"
++        + itemId
++        + R"(" ChangeKey="ck1" />)"
++          R"(<t:ParentFolderId Id=")"
++        + folderId
++        + R"(" ChangeKey="ck2" />)"
++          R"(</t:ModifiedEvent>)"
++          R"(</m:Notification></m:Notifications>)";
++}
++
++QStringList parentFolderIds(const EwsGetStreamingEventsRequest &req)
++{
++    QStringList ids;
++    for (const auto &resp : req.responses()) {
++        for (const auto &nfy : resp.notifications()) {
++            for (const auto &event : nfy.events()) {
++                ids.append(event.parentFolderId().id());
++            }
++        }
++    }
++    return ids;
++}
++}
++
++/* Two documents may arrive in one piece; both must be processed. */
++void UtEwsGetStreamingEventsRequest::twoDocumentsInOneChunk()
++{
++    StreamingServer server;
++    QVERIFY(server.listen());
++    EwsClient client;
++    auto req = startRequest(server, client);
++    QVERIFY(req);
++    QSignalSpy eventsSpy(req.get(), &EwsGetStreamingEventsRequest::eventsReceived);
++    QSignalSpy resultSpy(req.get(), &KJob::result);
++
++    server.conn->write(chunk(streamingResponse(notification("item1", "folder1")) + "\r\n" + streamingResponse(notification("item2", "folder2"))));
++    QTRY_COMPARE(parentFolderIds(*req), QStringList({u"folder1"_s, u"folder2"_s}));
++    QCOMPARE(resultSpy.count(), 0);
++    QVERIFY(eventsSpy.count() >= 1);
++}
++
++/* A document may arrive in pieces with a pause in between; it must be
++ * processed once it is complete, together with the following one. */
++void UtEwsGetStreamingEventsRequest::documentSplitByPause()
++{
++    StreamingServer server;
++    QVERIFY(server.listen());
++    EwsClient client;
++    auto req = startRequest(server, client);
++    QVERIFY(req);
++    QSignalSpy eventsSpy(req.get(), &EwsGetStreamingEventsRequest::eventsReceived);
++    QSignalSpy resultSpy(req.get(), &KJob::result);
++
++    const QByteArray first = streamingResponse(notification("item1", "folder1"));
++    const QByteArray second = streamingResponse(notification("item2", "folder2"));
++    const qsizetype half = first.size() / 2;
++
++    server.conn->write(chunk(first.left(half)));
++    QTest::qWait(500);
++    QCOMPARE(eventsSpy.count(), 0);
++    QCOMPARE(resultSpy.count(), 0);
++
++    server.conn->write(chunk(first.mid(half) + second));
++    QTRY_COMPARE(parentFolderIds(*req), QStringList({u"folder1"_s, u"folder2"_s}));
++    QCOMPARE(resultSpy.count(), 0);
++
++    // The server ends the response on the connection timeout.
++    while (!req->responses().isEmpty()) {
++        req->eventsProcessed(req->responses().first());
++    }
++    server.conn->write("0\r\n\r\n");
++    QTRY_COMPARE(resultSpy.count(), 1);
++    QCOMPARE(req->error(), 0);
++}
++
++/* A piece may end in the middle of a multibyte UTF-8 character. */
++void UtEwsGetStreamingEventsRequest::documentSplitInCharacter()
++{
++    StreamingServer server;
++    QVERIFY(server.listen());
++    EwsClient client;
++    auto req = startRequest(server, client);
++    QVERIFY(req);
++    QSignalSpy resultSpy(req.get(), &KJob::result);
++
++    const QByteArray folderId = u"Kalender-\u00e4\u20ac"_s.toUtf8();
++    const QByteArray first = streamingResponse(notification("item1", folderId));
++    const qsizetype split = first.indexOf(folderId) + folderId.size() - 2; // inside the euro sign
++    const QByteArray second = streamingResponse(notification("item2", "folder2"));
++
++    server.conn->write(chunk(first.left(split)));
++    QTest::qWait(100);
++    server.conn->write(chunk(first.mid(split) + second));
++    QTRY_COMPARE(parentFolderIds(*req), QStringList({QString::fromUtf8(folderId), u"folder2"_s}));
++    QCOMPARE(resultSpy.count(), 0);
++}
++
+ /* Notifications have to be delivered while the server keeps the connection
+  * open, not only once the response is complete, which happens after the
+  * connection timeout of up to 30 minutes. */
