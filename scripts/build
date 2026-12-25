@@ -29,6 +29,9 @@ apply_patch_file() {
 if [[ $src == kcalutils ]]; then
     apply_patch_file "$root/patches/organizer.patch"
     packages=(libkpim6calendarutils6 libkcalendarutils-data libkcalendarutils-dev)
+elif [[ $src == eventviews ]]; then
+    apply_patch_file "$root/patches/meeting-feed.patch"
+    packages=(libkpim6eventviews6 libeventviews-data libeventviews-dev)
 elif [[ $src == calendarsupport ]]; then
     apply_patch_file "$root/patches/organizer-26.12.patch"
     packages=(libkpim6calendarsupport6 libcalendarsupport-data libcalendarsupport-dev)
@@ -42,7 +45,7 @@ else
 fi
 {
     printf '%s (%s) testing; urgency=medium\n\n' "$src" "$version"
-    printf '  * Display meeting organizers and import Exchange attendees.\n\n'
+    printf '  * Provide the meetings view and Exchange calendar improvements.\n\n'
     printf ' -- KDE PIM packaging <noreply@github.com>  %s\n\n' "$(dpkg-parsechangelog -S Date)"
     cat debian/changelog
 } > "$work/changelog"

@@ -17,8 +17,8 @@ source=$dist/main/source
 mkdir -p "$binary" "$source"
 dpkg-scanpackages --arch amd64 pool > "$binary/Packages"
 dpkg-scansources pool > "$source/Sources"
-test "$(grep -c '^Package: ' "$binary/Packages")" = 4
-test "$(grep -c '^Package: ' "$source/Sources")" = 2
+test "$(grep -c '^Package: ' "$binary/Packages")" = 7
+test "$(grep -c '^Package: ' "$source/Sources")" = 3
 gzip -nk "$binary/Packages" "$source/Sources"
 apt-ftparchive -o APT::FTPArchive::Release::Origin=emergy-korganizer \
     -o APT::FTPArchive::Release::Label=emergy-korganizer \

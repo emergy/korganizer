@@ -1,0 +1,660 @@
+Description: Scrollable upcoming meetings in the What's Next view
+Forwarded: no
+
+--- a/src/whatsnext/whatsnextview.cpp
++++ b/src/whatsnext/whatsnextview.cpp
+@@ -13,6 +13,7 @@
+ #include "calendarview_debug.h"
+ 
+ #include <Akonadi/CalendarUtils>
++#include "meetingfeed_p.h"
+ #include <CalendarSupport/KCalPrefs>
+ #include <CalendarSupport/Utils>
+ 
+@@ -40,9 +41,10 @@
+ {
+     connect(mView, &WhatsNextTextBrowser::showIncidence, this, &WhatsNextView::showIncidence);
+ 
+-    QBoxLayout *topLayout = new QVBoxLayout(this);
+-    topLayout->setContentsMargins({});
+-    topLayout->addWidget(mView);
++    auto *box = new Meetings::Layout(this, mView, [this] { updateView(); });
++    box->feed->open = [this](qint64 calendar, qint64 id) {
++        showIncidence(QUrl(QStringLiteral("event:meeting?itemId=%1&calendarId=%2").arg(id).arg(calendar)));
++    };
+ }
+ 
+ WhatsNextView::~WhatsNextView() = default;
+@@ -65,6 +67,20 @@
+ 
+ void WhatsNextView::updateView()
+ {
++    if (mView->isHidden()) {
++        auto *feed = static_cast<Meetings::Layout *>(layout())->feed;
++        const auto now = QDateTime::currentDateTime();
++        feed->selectDate(mStartDate, now.date());
++        QList<Meetings::Meeting> rows;
++        const auto sources = calendars();
++        for (const auto &cal : sources) {
++            Meetings::collect(rows, *cal, cal->collection().id(), now, feed->first, feed->first.addDays(feed->days),
++                              [&cal](const auto &incidence) { return cal->item(incidence).id(); });
++        }
++        feed->display(std::move(rows), now.date());
++        return;
++    }
++
+     KIconLoader *kil = KIconLoader::global();
+     QString ipath;
+     kil->loadIcon(QStringLiteral("office-calendar"), KIconLoader::NoGroup, 32, KIconLoader::DefaultState, QStringList(), &ipath);
+--- /dev/null
++++ b/src/whatsnext/meetingfeed_p.h
+@@ -0,0 +1,434 @@
++// SPDX-License-Identifier: GPL-2.0-or-later WITH LicenseRef-Qt-Commercial-exception-1.0
++#pragma once
++
++#include <KCalendarCore/Event>
++#include <KCalendarCore/OccurrenceIterator>
++#include <QAbstractButton>
++#include <QBoxLayout>
++#include <QDesktopServices>
++#include <QLabel>
++#include <QLocale>
++#include <QPainter>
++#include <QPushButton>
++#include <QRegularExpression>
++#include <QScrollArea>
++#include <QScrollBar>
++#include <QTimeZone>
++#include <QTimer>
++#include <QUrl>
++#include <algorithm>
++#include <functional>
++
++namespace EventViews::Meetings
++{
++using namespace Qt::Literals::StringLiterals;
++
++inline bool russian()
++{
++    return QLocale().language() == QLocale::Russian;
++}
++
++// Only offer calls on known services. A random link in the notes is not a meeting.
++inline QUrl conference(const KCalendarCore::Event &event)
++{
++    static const QRegularExpression link(QStringLiteral(R"(https://[^\s<>"']+)"), QRegularExpression::CaseInsensitiveOption);
++    static const QRegularExpression suffix(QStringLiteral(R"([.,;!\)\]}]+$)"));
++    for (const auto &text : {event.location(), event.url().toString(), event.description()}) {
++        auto links = link.globalMatch(text);
++        while (links.hasNext()) {
++            const auto raw = links.next().captured().remove(suffix).replace(u"&amp;"_s, u"&"_s);
++            const QUrl url(raw, QUrl::StrictMode);
++            if (!url.isValid() || !url.userInfo().isEmpty() || url.port(443) != 443 || url.path().size() < 2) {
++                continue;
++            }
++            const auto host = url.host();
++            if (host == u"ktalk.ru"_s || host.endsWith(u".ktalk.ru"_s) || host == u"meet.google.com"_s
++                || host == u"telemost.yandex.ru"_s || host == u"teams.microsoft.com"_s || host == u"teams.live.com"_s
++                || host == u"zoom.us"_s || host.endsWith(u".zoom.us"_s) || host.endsWith(u".webex.com"_s)) {
++                return url;
++            }
++        }
++    }
++    return {};
++}
++
++struct Meeting {
++    QDateTime start;
++    QDateTime end;
++    QString title;
++    QString host;
++    QUrl call;
++    qint64 calendar;
++    qint64 item;
++    bool live;
++    bool allDay;
++    bool operator==(const Meeting &) const = default;
++};
++
++inline void collect(QList<Meeting> &rows, const KCalendarCore::Calendar &calendar, qint64 calendarId,
++                    const QDateTime &now, QDate first, QDate until,
++                    const std::function<qint64(const KCalendarCore::Incidence::Ptr &)> &itemId)
++{
++    // Outlook sometimes sends a cancelled series with STATUS:CONFIRMED.
++    static const QRegularExpression cancelled(QStringLiteral(R"(^\s*(?:\[EXT\]\s*)?(?:cancel(?:l)?ed|отменено|отменена|отменён|отменен)\s*:)"),
++                                               QRegularExpression::CaseInsensitiveOption);
++    const auto zone = now.timeZone();
++    const auto limit = until.startOfDay(zone);
++    // Include overnight occurrences and handle moved exceptions through the KDE iterator.
++    KCalendarCore::OccurrenceIterator it(calendar, first.addDays(-1).startOfDay(zone), limit.addMSecs(-1));
++    while (it.hasNext()) {
++        it.next();
++        const auto event = it.incidence().dynamicCast<KCalendarCore::Event>();
++        if (!event || event->status() == KCalendarCore::Incidence::StatusCanceled || cancelled.match(event->summary()).hasMatch()) {
++            continue;
++        }
++        auto start = it.occurrenceStartDate().toTimeZone(zone);
++        auto end = it.occurrenceEndDate().toTimeZone(zone);
++        if (event->allDay()) {
++            start = it.occurrenceStartDate().date().startOfDay(zone);
++            end = start.addDays(1 + std::max<qint64>(0, event->dtStart().date().daysTo(event->dtEnd().date())));
++        }
++        if (!start.isValid() || start >= limit) {
++            continue;
++        }
++        const auto from = std::max(now, first.startOfDay(zone));
++        if (end > start ? end <= from : start < from) {
++            continue;
++        }
++        const auto id = itemId(event);
++        if (id < 0) {
++            continue;
++        }
++        const auto person = event->organizer();
++        const auto title = event->summary().simplified();
++        rows.append(Meeting{start, end, title.isEmpty() ? (russian() ? u"Без названия"_s : u"Untitled"_s) : title,
++                            person.name().isEmpty() ? person.email() : person.name(), conference(*event),
++                            calendarId, id, !event->allDay() && start <= now && now < end, event->allDay()});
++    }
++}
++
++inline QString heading(QDate date, QDate today)
++{
++    const QLocale locale;
++    auto label = locale.toString(date, u"dddd"_s);
++    if (date == today) {
++        label = russian() ? u"Сегодня"_s : u"Today"_s;
++    } else if (date == today.addDays(1)) {
++        label = russian() ? u"Завтра"_s : u"Tomorrow"_s;
++    }
++    if (!label.isEmpty()) {
++        label[0] = label.front().toUpper();
++    }
++    return label + u"   ·   "_s + locale.toString(date, date.year() == today.year() ? u"d MMMM"_s : u"d MMMM yyyy"_s);
++}
++
++inline QString duration(const Meeting &row)
++{
++    const auto mins = (row.start.secsTo(row.end) + 59) / 60;
++    if (row.allDay || mins <= 0) {
++        return {};
++    }
++    QStringList parts;
++    if (mins >= 60) {
++        parts << QString::number(mins / 60) + (russian() ? u" ч"_s : u" h"_s);
++    }
++    if (mins % 60) {
++        parts << QString::number(mins % 60) + (russian() ? u" мин"_s : u" min"_s);
++    }
++    return parts.join(u' ');
++}
++
++class Card final : public QAbstractButton
++{
++public:
++    explicit Card(const Meeting &meeting)
++        : row(meeting)
++    {
++        setCursor(Qt::PointingHandCursor);
++        setFocusPolicy(Qt::StrongFocus);
++        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
++        const auto start = row.start.toString(u"HH:mm"_s);
++        const auto end = row.end > row.start ? row.end.toString(u"HH:mm"_s) : QString();
++        time = row.allDay ? (russian() ? u"Весь день"_s : u"All day"_s) : start;
++        if (!row.allDay && !end.isEmpty()) {
++            time += u" – "_s + end;
++        }
++        if (!row.host.isEmpty()) {
++            detail = row.host;
++        }
++        const auto length = duration(row);
++        if (!length.isEmpty()) {
++            if (!detail.isEmpty()) {
++                detail += u"   ·   "_s;
++            }
++            detail += length;
++        }
++        if (row.live) {
++            time = (russian() ? u"Сейчас   "_s : u"Now   "_s) + time;
++        }
++        setAccessibleName(time + u"  "_s + row.title + u"  "_s + detail);
++        setToolTip(u"<qt>"_s + accessibleName().toHtmlEscaped() + u"</qt>"_s);
++        if (!row.call.isEmpty()) {
++            join = new QPushButton(russian() ? u"Подключиться"_s : u"Join"_s, this);
++            join->setStyleSheet(QStringLiteral(
++                "QPushButton { border-radius: 7px; padding: 7px 11px; background: palette(button); color: palette(button-text); }"
++                "QPushButton:hover, QPushButton:focus { background: palette(highlight); color: palette(highlighted-text); }"));
++            join->setToolTip(row.call.host());
++            join->setAccessibleName(join->text() + u" · "_s + row.call.host());
++            join->setCursor(Qt::PointingHandCursor);
++            join->setIcon(QIcon::fromTheme(u"camera-video"_s));
++            fullWidth = join->sizeHint().width();
++            connect(join, &QPushButton::clicked, this, [this] { QDesktopServices::openUrl(row.call); });
++        }
++    }
++
++    QSize sizeHint() const override
++    {
++        return {240, fontMetrics().height() * 3 + 32};
++    }
++
++protected:
++    void resizeEvent(QResizeEvent *) override
++    {
++        if (join) {
++            const auto size = join->sizeHint();
++            const bool compact = width() < fullWidth + 315;
++            join->setText(compact ? (join->icon().isNull() ? u"↗"_s : QString()) : (russian() ? u"Подключиться"_s : u"Join"_s));
++            const int w = compact ? 40 : fullWidth;
++            join->setGeometry(width() - w - 16, (height() - size.height()) / 2, w, size.height());
++        }
++    }
++
++    void paintEvent(QPaintEvent *) override
++    {
++        QPainter p(this);
++        p.setRenderHint(QPainter::Antialiasing);
++        const auto accent = palette().color(QPalette::Highlight);
++        auto surface = row.live || underMouse() ? accent : palette().color(QPalette::Text);
++        surface.setAlpha(row.live ? 40 : underMouse() ? 26 : 11);
++        p.setBrush(surface);
++        p.setPen(hasFocus() ? QPen(accent, 2) : QPen(Qt::NoPen));
++        p.drawRoundedRect(rect().adjusted(2, 2, -2, -2), 10, 10);
++        const int h = fontMetrics().height();
++        const int right = join ? join->x() - 12 : width() - 16;
++        const int left = 22;
++        const bool wide = width() >= 650;
++        const int body = wide ? 64 + fontMetrics().horizontalAdvance(u"00:00 – 00:00"_s) : left;
++        auto secondary = palette().color(QPalette::Text);
++        secondary.setAlpha(186);
++        p.setPen(Qt::NoPen);
++        p.setBrush(row.live ? accent : secondary);
++        p.drawRoundedRect(QRect(8, 15, row.live ? 5 : 3, height() - 30), 2, 2);
++        auto line = [&](int x, int y, int w, const QString &text, const QColor &color, bool bold) {
++            QFont f = font();
++            f.setBold(bold);
++            p.setFont(f);
++            p.setPen(color);
++            p.drawText(QRect(x, y, w, h + 4), Qt::AlignLeft | Qt::AlignVCenter,
++                       p.fontMetrics().elidedText(text, Qt::ElideRight, w));
++        };
++        const auto text = palette().color(QPalette::Text);
++        if (wide) {
++            const auto hours = row.live ? time.section(u"   "_s, 1) : time;
++            line(left, row.live ? h / 2 + 10 : h + 13, body - left - 6, hours, text, true);
++            if (row.live) {
++                line(left, h + h / 2 + 14, body - left - 6, russian() ? u"● Сейчас"_s : u"● Now"_s, text, true);
++            }
++        } else {
++            line(left, 8, right - left, time, text, true);
++        }
++        const int y = wide ? (detail.isEmpty() ? h + 13 : h / 2 + 10) : h + 12;
++        line(body, y, right - body, row.title, text, true);
++        line(body, y + h + 4, right - body, detail, secondary, false);
++    }
++
++private:
++    Meeting row;
++    QString time;
++    QString detail;
++    int fullWidth = 0;
++    QPushButton *join = nullptr;
++};
++
++class Feed final : public QScrollArea
++{
++public:
++    std::function<void()> refresh;
++    std::function<void(qint64, qint64)> open;
++    QDate first;
++    int days = 14;
++
++    explicit Feed(QWidget *parent = nullptr)
++        : QScrollArea(parent)
++    {
++        setFrameShape(QFrame::NoFrame);
++        setWidgetResizable(true);
++        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
++        auto *bar = verticalScrollBar();
++        connect(bar, &QScrollBar::valueChanged, this, [this, bar](int pos) {
++            if (pos > 0 && bar->maximum() - pos < 150 && !pending) {
++                pending = true;
++                QTimer::singleShot(0, this, [this] {
++                    pending = false;
++                    if (isVisible() && verticalScrollBar()->maximum() - verticalScrollBar()->value() < 150) {
++                        extend();
++                    }
++                });
++            }
++        });
++        auto *clock = new QTimer(this);
++        connect(clock, &QTimer::timeout, this, [this] {
++            if (isVisible() && refresh) {
++                refresh();
++            }
++        });
++        clock->start(15000);
++    }
++
++    void selectDate(QDate date, QDate today)
++    {
++        date = std::max(date, today);
++        if (date != first) {
++            first = date;
++            days = 14;
++            verticalScrollBar()->setValue(0);
++        }
++    }
++
++    void display(QList<Meeting> rows, QDate today)
++    {
++        std::stable_sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) {
++            return a.start < b.start;
++        });
++        if (rows == shown && today == lastToday && first == lastFirst && days == lastDays) {
++            return;
++        }
++        auto *bar = verticalScrollBar();
++        const int pos = bar->value();
++        int anchor = pos;
++        auto *page = new QWidget;
++        page->setBackgroundRole(QPalette::Base);
++        auto *column = new QVBoxLayout(page);
++        column->setContentsMargins(12, 6, 12, 16);
++        column->setSpacing(4);
++        column->setSizeConstraint(QLayout::SetMinAndMaxSize);
++        const auto oldCards = cards;
++        cards.clear();
++        QDate group;
++        for (const auto &row : std::as_const(rows)) {
++            const auto day = std::max(first, row.start.date());
++            if (day != group) {
++                group = day;
++                auto *label = new QLabel(heading(day, today));
++                label->setContentsMargins(8, 14, 0, 6);
++                QFont font = label->font();
++                font.setBold(true);
++                font.setPointSizeF(font.pointSizeF() + 2);
++                label->setFont(font);
++                column->addWidget(label);
++            }
++            auto *card = new Card(row);
++            connect(card, &QAbstractButton::clicked, this, [this, row] {
++                if (open) {
++                    open(row.calendar, row.item);
++                }
++            });
++            column->addWidget(card);
++            cards.append(card);
++        }
++        if (rows.isEmpty()) {
++            const auto to = QLocale().toString(first.addDays(days - 1), QLocale::ShortFormat);
++            auto *label = new QLabel((russian() ? u"До %1 встреч нет"_s : u"No events through %1"_s).arg(to));
++            label->setAlignment(Qt::AlignCenter);
++            label->setContentsMargins(8, 28, 8, 16);
++            column->addWidget(label);
++        }
++        auto *more = new QPushButton(russian() ? u"Ещё 14 дней"_s : u"Next 14 days"_s);
++        connect(more, &QPushButton::clicked, this, [this] { extend(); });
++        column->addSpacing(12);
++        column->addWidget(more, 0, Qt::AlignHCenter);
++        column->addStretch();
++        page->resize(viewport()->width(), page->minimumSizeHint().height());
++        column->activate();
++        if (pos > 0 && first == lastFirst) {
++            for (int i = 0; i < oldCards.size(); ++i) {
++                if (oldCards[i]->geometry().bottom() < pos) {
++                    continue;
++                }
++                const auto &old = shown[i];
++                const auto found = std::find_if(rows.cbegin(), rows.cend(), [&old](const auto &r) {
++                    return r.calendar == old.calendar && r.item == old.item && r.start == old.start;
++                });
++                if (found != rows.cend()) {
++                    anchor += cards[found - rows.cbegin()]->y() - oldCards[i]->y();
++                    break;
++                }
++            }
++        }
++        shown = std::move(rows);
++        lastToday = today;
++        lastFirst = first;
++        lastDays = days;
++        if (auto *old = takeWidget()) {
++            old->hide();
++            old->deleteLater();
++        }
++        setWidget(page);
++        page->show();
++        bar->setValue(anchor);
++    }
++
++private:
++    void extend()
++    {
++        if (refresh && first.addDays(days + 14).isValid()) {
++            days += 14;
++            refresh();
++        }
++    }
++    bool pending = false;
++    QDate lastToday;
++    QDate lastFirst;
++    int lastDays = 0;
++    QList<Meeting> shown;
++    QList<Card *> cards;
++};
++
++// Keep the installed WhatsNextView header and object size unchanged.
++class Layout final : public QVBoxLayout
++{
++public:
++    Feed *feed;
++    Layout(QWidget *parent, QWidget *summary, const std::function<void()> &update)
++        : QVBoxLayout(parent)
++        , feed(new Feed(parent))
++    {
++        setContentsMargins({});
++        auto *head = new QHBoxLayout;
++        auto *title = new QLabel(russian() ? u"Встречи"_s : u"Meetings"_s);
++        auto font = title->font();
++        font.setBold(true);
++        font.setPointSizeF(font.pointSizeF() + 4);
++        title->setFont(font);
++        auto *toggle = new QPushButton(russian() ? u"Сводка"_s : u"Summary"_s);
++        head->setContentsMargins(16, 4, 16, 4);
++        head->addWidget(title);
++        head->addStretch();
++        head->addWidget(toggle);
++        addLayout(head);
++        addWidget(feed);
++        addWidget(summary);
++        summary->hide();
++        feed->refresh = update;
++        QObject::connect(toggle, &QPushButton::clicked, parent, [this, title, toggle, summary, update] {
++            const bool meetings = feed->isHidden();
++            const auto label = title->text();
++            title->setText(toggle->text());
++            toggle->setText(label);
++            summary->setVisible(!meetings);
++            feed->setVisible(meetings);
++            update();
++        });
++    }
++};
++}
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -14,3 +14,5 @@
+     KF6::I18n
+     KF6::ConfigGui
+ )
++
++ecm_add_test(meetingfeedtest.cpp LINK_LIBRARIES Qt::Test Qt::Widgets KF6::CalendarCore)
+--- /dev/null
++++ b/tests/meetingfeedtest.cpp
+@@ -0,0 +1,164 @@
++// SPDX-License-Identifier: GPL-2.0-or-later WITH LicenseRef-Qt-Commercial-exception-1.0
++#ifndef Q_MOC_RUN
++#include "../src/whatsnext/meetingfeed_p.h"
++#endif
++#include <KCalendarCore/MemoryCalendar>
++#include <KCalendarCore/Recurrence>
++#include <QTest>
++
++using namespace EventViews::Meetings;
++using namespace KCalendarCore;
++using namespace Qt::Literals::StringLiterals;
++
++class FeedTest : public QObject
++{
++    Q_OBJECT
++    const QDate today{2026, 12, 25};
++    const QDateTime now{today, QTime(15, 30), QTimeZone::utc()};
++
++    Event::Ptr event(QString name, int offset)
++    {
++        auto e = Event::Ptr::create();
++        e->setSummary(name);
++        e->setDtStart(now.addSecs(offset));
++        e->setDtEnd(e->dtStart().addSecs(3600));
++        return e;
++    }
++
++    QList<Meeting> read(const Calendar &calendar)
++    {
++        QList<Meeting> rows;
++        collect(rows, calendar, 1, now, today, today.addDays(14), [](const auto &) { return 11; });
++        return rows;
++    }
++
++private Q_SLOTS:
++    void filters()
++    {
++        MemoryCalendar cal(QTimeZone::utc());
++        const auto active = event(u"Review"_s, -1200);
++        active->setOrganizer(Person(u"Test Host"_s, u"host@example.org"_s));
++        cal.addEvent(active);
++        cal.addEvent(event(u"Past"_s, -3600));
++        cal.addEvent(event(u"Canceled: Sync"_s, 300));
++        cal.addEvent(event(u"Отменено: План"_s, 300));
++        cal.addEvent(event(u"Outside"_s, 15 * 86400));
++        const auto cancelled = event(u"Old"_s, 900);
++        cancelled->setStatus(Incidence::StatusCanceled);
++        cal.addEvent(cancelled);
++        const auto rows = read(cal);
++        QCOMPARE(rows.size(), 1);
++        QVERIFY(rows.first().live);
++        QCOMPARE(rows.first().host, u"Test Host"_s);
++        QCOMPARE(rows.first().title, u"Review"_s);
++    }
++
++    void midnight()
++    {
++        MemoryCalendar cal(QTimeZone::utc());
++        const auto overnight = event(u"Overnight"_s, 0);
++        overnight->setDtStart(today.addDays(-1).startOfDay(QTimeZone::utc()).addSecs(23 * 3600));
++        overnight->setDtEnd(now.addSecs(300));
++        cal.addEvent(overnight);
++        const auto day = event(u"Holiday"_s, 0);
++        day->setDtStart(today.startOfDay(QTimeZone::utc()));
++        day->setDtEnd(day->dtStart());
++        day->setAllDay(true);
++        cal.addEvent(day);
++        const auto rows = read(cal);
++        QCOMPARE(rows.size(), 2);
++        QCOMPARE(std::count_if(rows.cbegin(), rows.cend(), [](const auto &r) { return r.live; }), 1);
++        QCOMPARE(std::count_if(rows.cbegin(), rows.cend(), [](const auto &r) { return r.allDay; }), 1);
++    }
++
++    void exceptions()
++    {
++        MemoryCalendar cal(QTimeZone::utc());
++        const auto daily = event(u"Daily"_s, 600);
++        daily->recurrence()->setDaily(1);
++        daily->recurrence()->setDuration(3);
++        daily->recurrence()->addExDate(today.addDays(1));
++        cal.addEvent(daily);
++        const auto moved = event(u"Moved"_s, 86400 + 900);
++        moved->setUid(daily->uid());
++        moved->setRecurrenceId(daily->dtStart().addDays(2));
++        cal.addEvent(moved);
++        const auto rows = read(cal);
++        QCOMPARE(rows.size(), 2);
++        QVERIFY(std::any_of(rows.begin(), rows.end(), [&](const auto &r) {
++            return r.title == u"Moved"_s && r.start == moved->dtStart();
++        }));
++    }
++
++    void links()
++    {
++        auto e = event(u"Test"_s, 100);
++        e->setLocation(u"https://ktalk.ru.other.example/room"_s);
++        e->setDescription(u"http://call.ktalk.ru/one https://call.ktalk.ru@evil.example/two https://evil.example@call.ktalk.ru/three file:///tmp/test"_s);
++        QVERIFY(conference(*e).isEmpty());
++        e->setDescription(u"Meeting URL https://work.ktalk.ru/abc?a=1&amp;b=2. Join by phone"_s);
++        QCOMPARE(conference(*e).toString(), u"https://work.ktalk.ru/abc?a=1&b=2"_s);
++        e->setLocation(u"https://meet.google.com/abc-defg-hij"_s);
++        QCOMPARE(conference(*e).host(), u"meet.google.com"_s);
++    }
++
++    void list()
++    {
++        QLocale::setDefault(QLocale(QLocale::Russian));
++        QCOMPARE(heading(today, today), u"Сегодня   ·   25 декабря"_s);
++        QVERIFY(heading(today.addDays(1), today).startsWith(u"Завтра"_s));
++        QWidget window;
++        auto *summary = new QLabel(u"Summary"_s, &window);
++        auto *layout = new Layout(&window, summary, [] {});
++        auto *feed = layout->feed;
++        window.resize(850, 620);
++        QPalette palette;
++        palette.setColor(QPalette::Window, QColor(32, 35, 38));
++        palette.setColor(QPalette::Base, QColor(24, 27, 30));
++        palette.setColor(QPalette::Text, Qt::white);
++        palette.setColor(QPalette::WindowText, Qt::white);
++        palette.setColor(QPalette::Button, QColor(50, 55, 60));
++        palette.setColor(QPalette::ButtonText, Qt::white);
++        palette.setColor(QPalette::Highlight, QColor(70, 172, 244));
++        window.setPalette(palette);
++        feed->selectDate(today.addDays(-1), today);
++        QCOMPARE(feed->first, today);
++        QList<Meeting> rows;
++        const QUrl call(u"https://demo.ktalk.ru/example"_s);
++        for (int i = 0; i < 21; ++i) {
++            const auto start = now.addSecs(-1800 + (i % 2) * 5400 + i / 2 * 86400);
++            rows.prepend({start, start.addSecs(i % 2 ? 1800 : 3600),
++                          i % 2 ? u"Планирование задач на неделю"_s : u"Обзор инфраструктуры и планов команды"_s,
++                          i % 2 ? u"Анна Петрова"_s : u"Михаил Соколов"_s,
++                          i % 3 ? QUrl() : call, 1, i + 1, !i, false});
++        }
++        feed->display(rows, today);
++        window.show();
++        QTRY_VERIFY(feed->verticalScrollBar()->maximum() > 0);
++        auto *first = static_cast<Card *>(feed->widget()->layout()->itemAt(1)->widget());
++        QVERIFY(first->accessibleName().contains(u"Сейчас"_s));
++        QVERIFY(first->findChild<QPushButton *>());
++        qint64 opened = 0;
++        feed->open = [&](qint64, qint64 id) { opened = id; };
++        first->click();
++        QCOMPARE(opened, 1);
++        if (qEnvironmentVariableIsSet("FEED_PREVIEW")) {
++            window.grab().save(u"/out/preview.png"_s);
++            window.resize(400, 620);
++            QTest::qWait(50);
++            window.grab().save(u"/out/narrow.png"_s);
++        }
++        feed->refresh = [feed, rows, this] { feed->display(rows, today); };
++        auto *bar = feed->verticalScrollBar();
++        bar->setValue(bar->maximum());
++        QTRY_COMPARE(feed->days, 28);
++        QVERIFY(bar->value() > 0);
++        feed->selectDate(today.addDays(2), today);
++        QCOMPARE(feed->days, 14);
++        QCOMPARE(bar->value(), 0);
++        feed->display({}, today);
++        QVERIFY(feed->widget()->findChild<QLabel *>()->text().contains(u"встреч нет"_s));
++    }
++};
++QTEST_MAIN(FeedTest)
++#include "meetingfeedtest.moc"
