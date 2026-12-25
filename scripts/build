@@ -18,6 +18,12 @@ if ! dpkg-checkbuilddeps; then
     apt-get --only-source build-dep -y --no-install-recommends "$src=$source"
 fi
 mkdir -p debian/patches
+if [[ $src == kcalutils || $src == calendarsupport ]]; then
+    # The formatter tests load the newly built Qt plugin and compare formatted HTML.
+    apt-get install -y --no-install-recommends libxml2-utils breeze-icon-theme
+    build_dir="obj-$(dpkg-architecture -qDEB_HOST_GNU_TYPE)"
+    export QT_PLUGIN_PATH="$PWD/$build_dir"
+fi
 apply_patch_file() {
     local name=${1##*/}
     test ! -e "debian/patches/$name"
