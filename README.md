@@ -2,6 +2,48 @@
 
 Патчи к пакетам KDE PIM для Debian testing, amd64. Сборка берёт текущие исходники из Debian и сохраняет обычные имена пакетов. Устанавливать отдельное приложение, заводить ещё одну учётную запись или передавать данные Exchange в CI не требуется.
 
+## Обновления через APT
+
+Подписанный архив для Debian testing на amd64 публикуется на [GitHub Pages](https://emergy.github.io/korganizer/dists/testing/InRelease). [Журнал сборок](https://github.com/emergy/korganizer/actions/workflows/packages.yml) показывает результат последней проверки. Об ошибках основной ветки [отдельное задание](.github/workflows/notify.yml) сообщает владельцу через GitHub Issues.
+
+### Первое подключение
+
+Запускайте из корня клона этого проекта. Сверьте отпечаток [открытого ключа](archive-key.asc) по независимому каналу. Проверьте [источник](packaging/emergy-korganizer.sources) и [приоритеты](packaging/00-korganizer-meetings). Команды остановятся, если одноимённые файлы уже есть. В таком случае сначала сравните их содержимое.
+
+```bash
+(
+  set -euo pipefail
+  test "$(dpkg --print-architecture)" = amd64
+  fingerprint=053AAB6039AEF7E535DAAA05C34119102E197AB0
+  tmp=$(mktemp -d)
+  gpg --batch --dearmor < archive-key.asc > "$tmp/keyring.gpg"
+  test "$(gpg --batch --show-keys --with-colons "$tmp/keyring.gpg" |
+    awk -F: '$1=="pub"{primary=1} $1=="fpr" && primary{print $10; primary=0}')" = "$fingerprint"
+  curl -fsSL https://emergy.github.io/korganizer/dists/testing/InRelease -o "$tmp/InRelease"
+  gpgv --keyring "$tmp/keyring.gpg" "$tmp/InRelease"
+  key=/etc/apt/keyrings/emergy-korganizer.gpg
+  pin=/etc/apt/preferences.d/00-korganizer-meetings
+  source=/etc/apt/sources.list.d/emergy-korganizer.sources
+  for path in "$key" "$pin" "$source"; do test ! -e "$path"; done
+  sudo install -m 0644 "$tmp/keyring.gpg" "$key"
+  sudo install -m 0644 packaging/00-korganizer-meetings "$pin"
+  sudo install -m 0644 packaging/emergy-korganizer.sources "$source"
+  sudo apt-get update
+)
+```
+
+Проверьте выбор пакетов на примере KDE Gear 26.08. При переходе на 26.12 проверьте замену библиотеки форматирования на CalendarSupport.
+
+```bash
+apt-cache policy korganizer libkpim6eventviews6 libeventviews-data \
+  kdepim-runtime libkpim6calendarutils6 libkcalendarutils-data
+apt-get -s --no-remove install korganizer libkpim6eventviews6 kdepim-runtime libkpim6calendarutils6
+```
+
+Если план устраивает, повторите команду установки через `sudo` без `-s`. Дальше применяйте обновления обычным способом. Репозиторий сам не запускает установку и не перезапускает приложения.
+
+Приоритет 700 позволяет дождаться сборки с патчами, когда более свежая версия из Debian уже доступна с приоритетом 500. Остальные пакеты из этого архива исключены из выбора. При сбое может задержаться и важное исправление Debian. Проверьте журнал сборок, срок действия индекса и список удержанных зависимостей. Для срочного возврата на пакеты Debian см. раздел об откате ниже.
+
 ## Что меняется
 
 ### Лента встреч
@@ -55,10 +97,10 @@ docker run --rm -v "$PWD:/project:ro" -v "$out:/out" debian:testing bash -ec '
 
 ## Автосборка и публикация
 
-[GitHub Actions](.github/workflows/packages.yml) запускается ежедневно в 03:43 UTC, при обновлении main, для pull request и вручную. По умолчанию доступны только артефакты сборки. Для публикации владелец репозитория выполняет отдельную настройку.
+[GitHub Actions](.github/workflows/packages.yml) запускается ежедневно в 03:43 UTC, при обновлении main, для pull request и вручную. В копии проекта по умолчанию доступны только артефакты сборки. Для публикации своего архива выполните следующие шаги.
 
 1. Включите GitHub Pages через Actions. Создайте отдельную ветку apt-state с пустым начальным коммитом. Сборки из main сохраняют там пакеты и контрольные суммы. При прежней версии используются проверенные файлы. Запись в эту ветку нужна только заданию публикации.
-2. Создайте окружение apt-signing с доступом только из main. Подготовьте отдельный ключ подписи архива и сохраните его закрытую часть как секрет APT_SIGNING_KEY. В APT_KEY_FINGERPRINT укажите полный отпечаток основного ключа из 40 шестнадцатеричных символов в верхнем регистре. Передайте пользователям отпечаток по доверенному каналу.
+2. Создайте окружение apt-signing с доступом только из main. Подготовьте отдельный ключ подписи архива и сохраните его закрытую часть как секрет APT_SIGNING_KEY. В переменной окружения GitHub apt-signing с именем APT_KEY_FINGERPRINT укажите полный отпечаток основного ключа из 40 шестнадцатеричных символов в верхнем регистре. Передайте пользователям отпечаток по доверенному каналу.
 3. Установите переменную репозитория PUBLISH_APT в true и запустите workflow из main. Подпись и публикация для pull request выключены. Подписанный индекс действует семь дней. При сбое новая публикация не заменяет рабочую. После исправления проверьте актуальность индекса и кандидатов APT.
 
 ## Переход и откат
@@ -67,6 +109,6 @@ docker run --rm -v "$PWD:/project:ro" -v "$out:/out" debian:testing bash -ec '
 
 После публикации проверьте отпечаток открытого ключа archive-keyring.gpg. Для источника укажите URL Pages, типы deb и deb-src, выпуск testing, компонент main, архитектуру amd64 и Signed-By с отдельным файлом ключа. Проверьте кандидатов через `apt-cache policy` и план через `apt-get -s --no-remove install`. Для 26.08 нужны kdepim-runtime и libkpim6calendarutils6, для 26.12 ожидаются kdepim-runtime и libkpim6calendarsupport6. Пакет данных подтянется по зависимости. Пакет разработки нужен лишь при уже установленном аналоге.
 
-При старом запрете всей серии 26.08 локальная сборка тоже может получить приоритет −1. В этом случае [пример точечного исключения](packaging/00-korganizer-meetings) должен читаться раньше запрета. Перед установкой проверьте итоговый выбор APT. Для обычной конфигурации это исключение не нужно.
+При старом запрете всей серии 26.08 локальная сборка тоже может получить приоритет −1. Проверьте, что правило 00-korganizer-meetings читается раньше запрета.
 
 После установки перезапустите использующие библиотеку приложения и экземпляр ресурса EWS. Проверьте новую встречу с обязательным и необязательным участником, карточку и подсказку. Для возврата отключите подключённый архив и его исключение APT. Выберите прежние согласованные версии библиотеки, пакета данных и kdepim-runtime, проверьте план с `apt-get -s --allow-downgrades install пакет=версия`. До 26.12 при наличии прежней сборки с исправлениями уведомлений используйте её для возврата. Не очищайте базу Akonadi.

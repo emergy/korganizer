@@ -42,7 +42,9 @@ elif [[ $src == korganizer ]]; then
     apply_patch_file "$root/patches/meetings-navigation.patch"
     packages=(korganizer)
     # Run tests under a private D-Bus session below. Debian ignores failures in dh_auto_test.
-    apt-get install -y --no-install-recommends dbus-daemon akonadi-server akonadi-backend-sqlite
+    # Akonadi needs a calendar resource to populate the collection tree.
+    apt-get install -y --no-install-recommends dbus-daemon akonadi-server akonadi-backend-sqlite kdepim-runtime
+    test -x /usr/bin/akonadi_ical_resource
     export DEB_BUILD_OPTIONS="${DEB_BUILD_OPTIONS:-} nocheck"
 elif [[ $src == calendarsupport ]]; then
     apply_patch_file "$root/patches/organizer-26.12.patch"
