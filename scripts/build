@@ -32,6 +32,12 @@ if [[ $src == kcalutils ]]; then
 elif [[ $src == eventviews ]]; then
     apply_patch_file "$root/patches/meeting-feed.patch"
     packages=(libkpim6eventviews6 libeventviews-data libeventviews-dev)
+elif [[ $src == korganizer ]]; then
+    apply_patch_file "$root/patches/meetings-navigation.patch"
+    packages=(korganizer)
+    # Run tests under a private D-Bus session below. Debian ignores failures in dh_auto_test.
+    apt-get install -y --no-install-recommends dbus-daemon akonadi-server akonadi-backend-sqlite
+    export DEB_BUILD_OPTIONS="${DEB_BUILD_OPTIONS:-} nocheck"
 elif [[ $src == calendarsupport ]]; then
     apply_patch_file "$root/patches/organizer-26.12.patch"
     packages=(libkpim6calendarsupport6 libcalendarsupport-data libcalendarsupport-dev)
@@ -60,7 +66,21 @@ run_test() {
     test -x "$exe"
     "$exe" "$@"
 }
-if [[ $src != kdepim-runtime ]]; then
+if [[ $src == korganizer ]]; then
+    dpkg-source --before-build .
+    # Use the same private locations as QStandardPaths in test mode.
+    export HOME="$work/home" XDG_RUNTIME_DIR="$work/run" AKONADI_DISABLE_AGENT_AUTOSTART=true
+    export XDG_CONFIG_HOME="$HOME/.qttest/config" XDG_DATA_HOME="$HOME/.qttest/share" XDG_CACHE_HOME="$HOME/.qttest/cache"
+    mkdir -m 700 "$XDG_RUNTIME_DIR" "$HOME"
+    mkdir -p "$XDG_CONFIG_HOME/akonadi"
+    printf '[General]\nDriver=QSQLITE\n' > "$XDG_CONFIG_HOME/akonadi/akonadiserverrc"
+    # The upstream popup-menu fixture requires Knut agents missing in Debian.
+    dbus-run-session -- bash -ec '
+        akonadictl start
+        trap "akonadictl stop" EXIT
+        ctest --test-dir obj-* --timeout 70 --output-on-failure --no-tests=error -E "^akonadi-.*-koeventpopupmenutest$"
+    '
+elif [[ $src != kdepim-runtime ]]; then
     dpkg-source --before-build .
     ctest --test-dir obj-* --output-on-failure --no-tests=error
 else

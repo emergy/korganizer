@@ -1,0 +1,209 @@
+Description: Start standalone KOrganizer in Meetings and preview events in the sidebar
+Forwarded: no
+
+--- a/src/data/korganizerui.rc
++++ b/src/data/korganizerui.rc
+@@ -1,6 +1,6 @@
+ <?xml version="1.0"?>
+ <!DOCTYPE gui>
+-<gui name="korganizer" version="449" translationDomain="korganizer">
++<gui name="korganizer" version="450" translationDomain="korganizer">
+   <MenuBar>
+     <Menu name="file">
+       <text>&amp;File</text>
+@@ -126,6 +126,7 @@
+   </ToolBar>
+   <ToolBar noMerge="1" name="korganizer_toolbar">
+     <text>Views</text>
++    <Action name="view_whatsnext"/>
+     <Action name="view_agenda"/>
+     <Action name="view_month"/>
+     <Action name="view_timeline"/>
+--- a/src/actionmanager.cpp
++++ b/src/actionmanager.cpp
+@@ -337,6 +337,7 @@
+ 
+     /** What's Next View Action **/
+     action = new QAction(QIcon::fromTheme(QStringLiteral("view-calendar-upcoming-events")), i18nc("@action:inmenu", "What's &Next"), this);
++    action->setIconText(QLocale().language() == QLocale::Russian ? QStringLiteral("Встречи") : QStringLiteral("Meetings"));
+     action->setStatusTip(i18nc("@info:status", "What's Next View"));
+     action->setToolTip(i18nc("@info:tooltip", "Switch to the What's Next View"));
+     action->setWhatsThis(i18nc("@info:whatsthis",
+@@ -719,6 +720,9 @@
+     mEventViewerShowAction = new KToggleAction(i18nc("@action:inmenu", "Show Item Viewer"), this);
+     mACollection->addAction(QStringLiteral("show_eventviewer"), mEventViewerShowAction);
+     connect(mEventViewerShowAction, &KToggleAction::triggered, this, &ActionManager::toggleEventViewer);
++    connect(mCalendarView, &CalendarView::meetingPreviewShown, this, [this] {
++        mEventViewerShowAction->setChecked(true);
++    });
+ 
+     KConfigGroup const config(KSharedConfig::openConfig(), QStringLiteral("Settings"));
+     mDateNavigatorShowAction->setChecked(config.readEntry("DateNavigatorVisible", true));
+--- a/src/calendarview.h
++++ b/src/calendarview.h
+@@ -236,6 +236,7 @@
+     void statusMessage(const QString &);
+ 
+     void calendarViewExpanded(bool);
++    void meetingPreviewShown();
+ 
+     /** Emitted when auto-archiving options were modified */
+     void autoArchivingSettingsModified();
+--- a/src/calendarview.cpp
++++ b/src/calendarview.cpp
+@@ -470,12 +470,22 @@
+     mLeftSplitterSizes = geometryConfig.readEntry("Separator2", QList<int>());
+     mLeftSplitterSizesTodo = geometryConfig.readEntry("Separator2Todo", QList<int>());
+ 
+-    mViewManager->readSettings(config.data());
++    // Keep Kontact's view restoration separate from standalone KOrganizer.
++    const bool meetings = window()->inherits("KOrganizer");
++    if (meetings) {
++        mViewManager->showWhatsNextView();
++    } else {
++        mViewManager->readSettings(config.data());
++    }
+     mTodoList->restoreLayout(config.data(), QStringLiteral("Sidebar Todo View"), true);
+ 
+     readFilterSettings(config.data());
+ 
+     KConfigGroup const viewsConfig(config, QStringLiteral("Views"));
++    if (meetings) {
++        mDateNavigator->selectDate(QDate::currentDate());
++        return;
++    }
+     int const dateCount = viewsConfig.readEntry("ShownDatesCount", 7);
+     if (dateCount == 7) {
+         mDateNavigator->selectWeek();
+@@ -1908,6 +1918,29 @@
+ 
+ void CalendarView::processMainViewSelection(const Akonadi::Item &item, const QDate &date)
+ {
++    if (item.isValid() && mViewManager->currentView() && mViewManager->currentView()->inherits("KOWhatsNextView")) {
++        // A preview should not enable edit/delete actions for a stale selection.
++        mTodoList->clearSelection();
++        processIncidenceSelection(Akonadi::Item(), QDate());
++        if (mLeftFrame->isHidden()) {
++            showSideBar(true);
++        }
++        if (mPanner->sizes().value(0) == 0) {
++            mPanner->setSizes({mPanner->width() / 3, 2 * mPanner->width() / 3});
++        }
++        showEventViewer(true);
++        // A pane that was hidden at startup can reopen only a few pixels high.
++        auto sizes = mLeftSplitter->sizes();
++        const int index = mLeftSplitter->indexOf(mEventViewerBox);
++        if (index >= 0 && sizes.value(index) < qMin(160, mLeftSplitter->height() / 3)) {
++            sizes[index] = mLeftSplitter->height();
++            mLeftSplitter->setSizes(sizes);
++            mLeftSplitterSizes = mLeftSplitter->sizes();
++        }
++        Q_EMIT meetingPreviewShown();
++        mEventViewer->setIncidence(item, date);
++        return;
++    }
+     if (CalendarSupport::hasIncidence(item)) {
+         mTodoList->clearSelection();
+     }
+@@ -2240,6 +2273,17 @@
+ {
+     KCalendarCore::Incidence::Ptr const incidence = Akonadi::CalendarUtils::incidence(item);
+     if (CalendarSupport::hasEvent(item)) {
++        if (viewManager()->currentView()->inherits("KOWhatsNextView")
++            || (window()->inherits("KOrganizer") && !viewManager()->agendaIsSelected())) {
++            viewManager()->showWhatsNextView();
++            const auto start = incidence->dtStart();
++            const auto date = incidence->allDay() ? start.date() : start.toLocalTime().date();
++            if (!incidence->recurs() && date.isValid()) {
++                mDateNavigator->selectDate(qMax(date, QDate::currentDate()));
++            }
++            processMainViewSelection(item, incidence->recurs() ? QDate() : date);
++            return;
++        }
+         if (!viewManager()->currentView()->inherits("KOEventView")) {
+             viewManager()->showAgendaView();
+         }
+--- a/src/autotests/CMakeLists.txt
++++ b/src/autotests/CMakeLists.txt
+@@ -1,6 +1,11 @@
+ # SPDX-FileCopyrightText: none
+ # SPDX-License-Identifier: BSD-3-Clause
+ set(EXECUTABLE_OUTPUT_PATH ${CMAKE_CURRENT_BINARY_DIR})
++
++ecm_add_test(testmeetings.cpp
++    LINK_LIBRARIES Qt::Test KF6::ConfigCore KF6::CalendarCore KPim6::CalendarSupport
++        KPim6::AkonadiCalendar korganizer_core korganizer_interfaces korganizerprivate
++)
+ 
+ ########### next target ###############
+ 
+--- /dev/null
++++ b/src/autotests/testmeetings.cpp
+@@ -0,0 +1,67 @@
++// SPDX-License-Identifier: GPL-2.0-or-later WITH LicenseRef-Qt-Commercial-exception-1.0
++#include "../calendarview.h"
++#include <Akonadi/CollectionFetchJob>
++#include <Akonadi/EntityTreeModel>
++#include <CalendarSupport/IncidenceViewer>
++#include <KCalendarCore/Event>
++#include <KConfigGroup>
++#include <KSharedConfig>
++#include <QStandardPaths>
++#include <QTest>
++
++// Reproduce the top-level widget type without starting a second application.
++class KOrganizer : public QWidget
++{
++    Q_OBJECT
++};
++
++class TestMeetings : public QObject
++{
++    Q_OBJECT
++private Q_SLOTS:
++    void cleanupTestCase()
++    {
++        // Finish outstanding Akonadi requests before QApplication is destroyed.
++        auto *barrier = new Akonadi::CollectionFetchJob(Akonadi::Collection::root(), Akonadi::CollectionFetchJob::Base);
++        QVERIFY(barrier->exec());
++        QTest::qWait(300);
++        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
++    }
++
++    void preview()
++    {
++        QStandardPaths::setTestModeEnabled(true);
++        auto config = KSharedConfig::openConfig();
++        KConfigGroup(config, QStringLiteral("General")).writeEntry("Current View", QStringLiteral("Agenda"));
++        KConfigGroup(config, QStringLiteral("Views")).writeEntry("ShownDatesCount", 7);
++        KOrganizer window;
++        CalendarView view(&window);
++        view.readSettings();
++        view.readSettings();
++        QTRY_VERIFY(view.calendar()->entityTreeModel()->isCollectionTreeFetched());
++        auto *feed = view.currentView();
++        QVERIFY(feed && feed->inherits("KOWhatsNextView"));
++        auto *viewer = view.findChild<CalendarSupport::IncidenceViewer *>(QStringLiteral("EventViewer"));
++        QVERIFY(viewer);
++        view.showSideBar(false);
++        view.showEventViewer(false);
++        auto event = KCalendarCore::Event::Ptr::create();
++        event->setSummary(QStringLiteral("Sample meeting"));
++        event->setDtStart(QDateTime::currentDateTime().addDays(1));
++        event->setDtEnd(event->dtStart().addSecs(3600));
++        Akonadi::Item item(101);
++        item.setMimeType(KCalendarCore::Event::eventMimeType());
++        item.setPayload(event);
++        const auto before = QApplication::topLevelWidgets();
++        Q_EMIT feed->incidenceSelected(item, event->dtStart().date());
++        QVERIFY(viewer->isVisibleTo(&window));
++        QCOMPARE(viewer->item().id(), item.id());
++        view.showIncidenceContext(item);
++        QCOMPARE(view.currentView(), feed);
++        for (auto *widget : QApplication::topLevelWidgets()) {
++            QVERIFY(before.contains(widget) || !widget->inherits("KOEventViewerDialog"));
++        }
++    }
++};
++QTEST_MAIN(TestMeetings)
++#include "testmeetings.moc"

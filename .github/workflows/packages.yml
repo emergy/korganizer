@@ -35,7 +35,7 @@ jobs:
             -v "$PWD/previous:/previous:ro" debian:testing bash -ec '
               /project/scripts/prepare
               /project/scripts/bundle /out /previous
-              apt-get -s --no-install-recommends install korganizer /out/pool/*/*/*.deb
+              apt-get -s --no-install-recommends install /out/pool/*/*/*.deb
             '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

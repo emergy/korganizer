@@ -13,7 +13,7 @@ if dpkg --compare-versions "$support" ge 4:26.12.0; then
 else
     viewer=kcalutils
 fi
-for src in "$viewer" eventviews kdepim-runtime; do
+for src in "$viewer" eventviews kdepim-runtime korganizer; do
     read -r source version < <(scripts/version "$src")
     key="$src/${version#*:}"
     dest="$out/pool/$key"

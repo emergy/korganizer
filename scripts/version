@@ -4,6 +4,7 @@ export LC_ALL=C
 case "${1:?}" in
     calendarsupport) package=libkpim6calendarsupport6 ;;
     eventviews) package=libkpim6eventviews6 ;;
+    korganizer) package=korganizer ;;
     kcalutils) package=libkpim6calendarutils6 ;;
     kdepim-runtime) package=kdepim-runtime ;;
     *) exit 2 ;;
