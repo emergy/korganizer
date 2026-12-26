@@ -1,0 +1,985 @@
+Description: Add a Plasma-style date picker with markers for calendar occurrences
+Forwarded: no
+
+--- a/src/datenavigatorcontainer.cpp
++++ b/src/datenavigatorcontainer.cpp
+@@ -15,7 +15,6 @@
+ #include "kodaymatrix.h"
+ #include "koglobals.h"
+ #include "widgets/kdatenavigator.h"
+-#include "widgets/navigatorbar.h"
+ 
+ #include <KLocalizedString>
+ 
+@@ -169,7 +168,9 @@
+ 
+         // If the datelist crosses months we won't know which month to show
+         // so we read what's in preferredMonth
+-        const bool changingMonth = preferredMonth.isValid() && mNavigatorView->month().month() != preferredMonth.month();
++        const auto target = !preferredMonth.isValid() && mExtraViews.isEmpty() && dateList.size() == 1 ? start : preferredMonth;
++        const bool changingMonth = target.isValid() && (mNavigatorView->month().month() != target.month()
++                                                        || mNavigatorView->month().year() != target.year());
+ 
+         if (start < navfirst // <- start should always be visible
+             || // end is not visible and we have a spare month at the beginning:
+@@ -265,29 +266,12 @@
+     int const height = size().height() / verticalCount;
+     int const width = size().width() / horizontalCount;
+ 
+-    NavigatorBar *bar = mNavigatorView->navigatorBar();
+-    if (horizontalCount > 1) {
+-        bar->showButtons(true, false);
+-    } else {
+-        bar->showButtons(true, true);
+-    }
+-
+     mNavigatorView->setGeometry((((KOGlobals::self()->reverseLayout()) ? (horizontalCount - 1) : 0) * width), 0, width, height);
+     for (int i = 0; i < mExtraViews.count(); ++i) {
+         int const x = (i + 1) % horizontalCount;
+         int const y = (i + 1) / horizontalCount;
+ 
+         KDateNavigator *view = mExtraViews.at(i);
+-        bar = view->navigatorBar();
+-        if (y > 0) {
+-            bar->showButtons(false, false);
+-        } else {
+-            if (x + 1 == horizontalCount) {
+-                bar->showButtons(false, true);
+-            } else {
+-                bar->showButtons(false, false);
+-            }
+-        }
+         view->setGeometry((((KOGlobals::self()->reverseLayout()) ? (horizontalCount - 1 - x) : x) * width), y * height, width, height);
+     }
+ }
+@@ -380,7 +364,8 @@
+     KDateNavigator *navigator = firstNavigatorForDate(firstDate);
+     navigator = navigator ? navigator : qobject_cast<KDateNavigator *>(sender());
+ 
+-    Q_EMIT datesSelected(dateList, navigator->month());
++    const auto preferred = dateList.size() == 1 && mExtraViews.isEmpty() ? firstDate : navigator->month();
++    Q_EMIT datesSelected(dateList, preferred);
+ }
+ 
+ void DateNavigatorContainer::handleWeekClickedSignal(const QDate &week, const QDate &)
+--- a/src/widgets/kdatenavigator.h
++++ b/src/widgets/kdatenavigator.h
+@@ -16,7 +16,9 @@
+ #include <QFrame>
+ 
+ class KODayMatrix;
+-class NavigatorBar;
++class QButtonGroup;
++class QPushButton;
++class QStackedWidget;
+ 
+ namespace Akonadi
+ {
+@@ -43,11 +45,6 @@
+     }
+ 
+     [[nodiscard]] QSizePolicy navBarSizePolicy() const;
+-
+-    NavigatorBar *navigatorBar() const
+-    {
+-        return mNavigatorBar;
+-    }
+ 
+     [[nodiscard]] QDate startDate() const;
+     [[nodiscard]] QDate endDate() const;
+@@ -108,7 +105,16 @@
+ private:
+     void selectWeekHelper(int weekDifference);
+     void selectMonthHelper(int monthDifference);
+-    NavigatorBar *const mNavigatorBar;
++    enum Page { Days, Months, Years };
++    void showPage(Page page);
++    void step(int delta);
++    void choose(int index);
++    QButtonGroup *mTabs = nullptr;
++    QStackedWidget *mPages = nullptr;
++    QLabel *mPeriod = nullptr;
++    QPushButton *mChoices[12];
++    Page mPage = Days;
++    QDate mBrowse;
+ 
+     QLabel *mHeadings[7];
+     QLabel *mWeeknos[7];
+--- a/src/widgets/kdatenavigator.cpp
++++ b/src/widgets/kdatenavigator.cpp
+@@ -12,7 +12,11 @@
+ #include "kodaymatrix.h"
+ #include "koglobals.h"
+ #include "prefs/koprefs.h"
+-#include "widgets/navigatorbar.h"
++#include <QButtonGroup>
++#include <QHBoxLayout>
++#include <QPushButton>
++#include <QStackedWidget>
++#include <QVBoxLayout>
+ 
+ #include <KLocalizedString>
+ #include <QEvent>
+@@ -24,25 +28,92 @@
+ 
+ KDateNavigator::KDateNavigator(QWidget *parent)
+     : QFrame(parent)
+-    , mNavigatorBar(new NavigatorBar(this))
+     , mBaseDate(1970, 1, 1)
+ {
+-    auto topLayout = new QGridLayout(this);
++    setMinimumWidth(302);
++    auto *outer = new QVBoxLayout(this);
++    outer->setContentsMargins(5, 2, 5, 4);
++    outer->setSpacing(0);
++    auto *bar = new QHBoxLayout;
++    bar->setSpacing(0);
++    outer->addLayout(bar);
++    const bool ru = QLocale().language() == QLocale::Russian;
++    mTabs = new QButtonGroup(this);
++    auto button = [this, bar](const QString &text, int stretch = 0) {
++        auto *b = new QPushButton(text, this);
++        b->setFlat(true);
++        b->setCursor(Qt::PointingHandCursor);
++        b->setStyleSheet(QStringLiteral(
++            "QPushButton { font-weight: normal; padding: 7px 4px; border: none; border-bottom: 3px solid transparent; }"
++            "QPushButton:hover, QPushButton:focus { background: palette(alternate-base); }"
++            "QPushButton:checked { border-bottom-color: palette(highlight); }"));
++        bar->addWidget(b, stretch);
++        return b;
++    };
++    const QStringList titles = ru ? QStringList{QStringLiteral("Дни"), QStringLiteral("Месяцы"), QStringLiteral("Годы")}
++                                  : QStringList{i18n("Days"), i18n("Months"), i18n("Years")};
++    for (int i = Days; i <= Years; ++i) {
++        auto *tab = button(titles.at(i), 1);
++        tab->setObjectName(QStringLiteral("periodTab%1").arg(i));
++        tab->setCheckable(true);
++        mTabs->addButton(tab, i);
++    }
++    connect(mTabs, &QButtonGroup::idClicked, this, [this](int id) {
++        if (mPage == Days) {
++            mBrowse = mBaseDate;
++        }
++        showPage(static_cast<Page>(id));
++    });
++    const auto arrow = [this, button](int delta) {
++        const bool right = (delta > 0) != isRightToLeft();
++        auto *b = button(right ? QStringLiteral("›") : QStringLiteral("‹"));
++        b->setObjectName(delta > 0 ? QStringLiteral("periodNext") : QStringLiteral("periodPrevious"));
++        b->setAccessibleName(delta > 0 ? i18n("Next") : i18n("Previous"));
++        b->setMinimumWidth(26);
++        b->setStyleSheet(QStringLiteral(
++            "QPushButton { font-size: 26px; font-weight: normal; padding: 0 5px 3px; border: none; }"
++            "QPushButton:hover, QPushButton:focus { background: palette(alternate-base); }"));
++        connect(b, &QPushButton::clicked, this, [this, delta] { step(delta); });
++    };
++    arrow(-1);
++    auto *today = button(ru ? QStringLiteral("Сегодня") : i18n("Today"));
++    today->setObjectName(QStringLiteral("periodToday"));
++    connect(today, &QPushButton::clicked, this, [this] {
++        showPage(Days);
++        Q_EMIT todayClicked();
++    });
++    arrow(1);
++
++    mPeriod = new QLabel(this);
++    mPeriod->setAlignment(Qt::AlignCenter);
++    mPeriod->setStyleSheet(QStringLiteral("border-top: 1px solid palette(mid); padding-top: 3px;"));
++    outer->addWidget(mPeriod);
++    mPages = new QStackedWidget(this);
++    outer->addWidget(mPages, 1);
++    auto *days = new QWidget(mPages);
++    mPages->addWidget(days);
++    auto *picker = new QWidget(mPages);
++    mPages->addWidget(picker);
++    auto *grid = new QGridLayout(picker);
++    grid->setContentsMargins({});
++    grid->setSpacing(3);
++    for (int i = 0; i < 12; ++i) {
++        auto *choice = new QPushButton(picker);
++        mChoices[i] = choice;
++        choice->setObjectName(QStringLiteral("periodChoice%1").arg(i));
++        choice->setCursor(Qt::PointingHandCursor);
++        choice->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
++        choice->setCheckable(true);
++        choice->setStyleSheet(QStringLiteral(
++            "QPushButton { border: 1px solid transparent; border-radius: 5px; }"
++            "QPushButton:hover, QPushButton:focus { background: palette(alternate-base); }"
++            "QPushButton:checked { border-color: palette(highlight); font-weight: bold; }"));
++        grid->addWidget(choice, i / 3, i % 3);
++        connect(choice, &QPushButton::clicked, this, [this, i] { choose(i); });
++    }
++    auto *topLayout = new QGridLayout(days);
+     topLayout->setContentsMargins({});
+     topLayout->setSpacing(0);
+-
+-    topLayout->addWidget(mNavigatorBar, 0, 0, 1, 8);
+-
+-    connect(mNavigatorBar, &NavigatorBar::fullWindowClicked, this, &KDateNavigator::fullWindowClicked);
+-    connect(mNavigatorBar, &NavigatorBar::todayClicked, this, &KDateNavigator::todayClicked);
+-    connect(mNavigatorBar, &NavigatorBar::prevYearClicked, this, &KDateNavigator::prevYearClicked);
+-    connect(mNavigatorBar, &NavigatorBar::prevMonthClicked, this, &KDateNavigator::prevMonthClicked);
+-    connect(mNavigatorBar, &NavigatorBar::prevWeekClicked, this, &KDateNavigator::prevWeekClicked);
+-    connect(mNavigatorBar, &NavigatorBar::nextWeekClicked, this, &KDateNavigator::nextWeekClicked);
+-    connect(mNavigatorBar, &NavigatorBar::nextMonthClicked, this, &KDateNavigator::nextMonthClicked);
+-    connect(mNavigatorBar, &NavigatorBar::nextYearClicked, this, &KDateNavigator::nextYearClicked);
+-    connect(mNavigatorBar, &NavigatorBar::monthSelected, this, &KDateNavigator::monthSelected);
+-    connect(mNavigatorBar, &NavigatorBar::yearSelected, this, &KDateNavigator::yearSelected);
+ 
+     QString const generalFont = QFontDatabase::systemFont(QFontDatabase::GeneralFont).family();
+ 
+@@ -78,12 +149,67 @@
+     connect(mDayMatrix, &KODayMatrix::newTodoSignal, this, &KDateNavigator::newTodoSignal);
+     connect(mDayMatrix, &KODayMatrix::newJournalSignal, this, &KDateNavigator::newJournalSignal);
+ 
++    for (int col = 1; col <= 7; ++col) {
++        topLayout->setColumnStretch(col, 1);
++    }
++    for (int row = 2; row < 8; ++row) {
++        topLayout->setRowStretch(row, 1);
++    }
++    topLayout->setRowMinimumHeight(1, fontMetrics().height() + 8);
++    mDayMatrix->setMinimumSize(7 * 32, 6 * (fontMetrics().height() + 26));
+     topLayout->addWidget(mDayMatrix, 2, 1, 6, 7);
++    showPage(Days);
+ 
+     // read settings from configuration file.
+     updateConfig();
+ }
+ 
++void KDateNavigator::showPage(Page page)
++{
++    mPage = page;
++    mTabs->button(page)->setChecked(true);
++    mPages->setCurrentIndex(page == Days ? 0 : 1);
++    const QLocale locale;
++    if (page == Days) {
++        mPeriod->setText(locale.standaloneMonthName(mBaseDate.month()) + QStringLiteral(" %1").arg(mBaseDate.year()));
++        return;
++    }
++    const int year = mBrowse.year();
++    const int first = year - year % 10 - 1;
++    mPeriod->setText(page == Years ? QStringLiteral("%1 – %2").arg(first).arg(first + 11) : QString::number(year));
++    for (int i = 0; i < 12; ++i) {
++        auto *choice = mChoices[i];
++        choice->setText(page == Years ? QString::number(first + i) : locale.standaloneMonthName(i + 1, QLocale::ShortFormat));
++        choice->setChecked(page == Years ? first + i == mBaseDate.year() : year == mBaseDate.year() && i + 1 == mBaseDate.month());
++    }
++}
++
++void KDateNavigator::step(int delta)
++{
++    if (mPage == Days) {
++        if (delta > 0) {
++            Q_EMIT nextMonthClicked();
++        } else {
++            Q_EMIT prevMonthClicked();
++        }
++    } else {
++        mBrowse = mBrowse.addYears(delta * (mPage == Months ? 1 : 10));
++        showPage(mPage);
++    }
++}
++
++void KDateNavigator::choose(int index)
++{
++    if (mPage == Years) {
++        mBrowse = QDate(mBrowse.year() - mBrowse.year() % 10 - 1 + index, 1, 1);
++        showPage(Months);
++    } else {
++        const QDate first(mBrowse.year(), index + 1, 1);
++        showPage(Days);
++        Q_EMIT datesSelected(KCalendarCore::DateList{first});
++    }
++}
++
+ KDateNavigator::~KDateNavigator() = default;
+ 
+ void KDateNavigator::addCalendar(const Akonadi::CollectionCalendar::Ptr &calendar)
+@@ -104,10 +230,8 @@
+         updateDates();
+         updateView();
+ 
+-        // Use the base date to show the monthname and year in the header
+-        KCalendarCore::DateList dates;
+-        dates.append(date);
+-        mNavigatorBar->selectDates(dates);
++        mBrowse = date;
++        showPage(Days);
+ 
+         update();
+         mDayMatrix->update();
+@@ -314,7 +438,9 @@
+ 
+ void KDateNavigator::wheelEvent(QWheelEvent *e)
+ {
+-    if (e->angleDelta().y() > 0) {
++    if (mPage != Days) {
++        step(e->angleDelta().y() > 0 ? -1 : 1);
++    } else if (e->angleDelta().y() > 0) {
+         Q_EMIT goPrevious();
+     } else {
+         Q_EMIT goNext();
+--- a/src/settings/korganizer.kcfg
++++ b/src/settings/korganizer.kcfg
+@@ -98,3 +98,3 @@
+       <whatsthis>Check this box to show the Date Navigator's week numbers.</whatsthis>
+-      <default>true</default>
++      <default>false</default>
+     </entry>
+--- /dev/null
++++ b/src/navigatorcounts_p.h
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: GPL-2.0-or-later WITH LicenseRef-Qt-Commercial-exception-1.0
++#pragma once
++
++#include <KCalendarCore/Event>
++#include <KCalendarCore/OccurrenceIterator>
++#include <KCalendarCore/Recurrence>
++#include <QHash>
++#include <QRegularExpression>
++#include <QTimeZone>
++
++namespace Navigator
++{
++inline void countEvents(QHash<QDate, int> &counts, const KCalendarCore::Calendar &calendar,
++                        QDate first, QDate last, bool daily, bool weekly)
++{
++    using namespace KCalendarCore;
++    // Match the feed's Exchange cancellations, including confirmed series.
++    static const QRegularExpression cancelled(QStringLiteral(R"(^\s*(?:\[EXT\]\s*)?(?:cancel(?:l)?ed|отменено|отменена|отменён|отменен)\s*:)"),
++                                              QRegularExpression::CaseInsensitiveOption);
++    const auto zone = QTimeZone::systemTimeZone();
++    OccurrenceIterator it(calendar, first.addDays(-1).startOfDay(zone), last.endOfDay(zone));
++    while (it.hasNext()) {
++        it.next();
++        const auto event = it.incidence().dynamicCast<Event>();
++        if (!event || event->status() == Incidence::StatusCanceled || cancelled.match(event->summary()).hasMatch()
++            || (!daily && event->recurrenceType() == Recurrence::rDaily)
++            || (!weekly && event->recurrenceType() == Recurrence::rWeekly)) {
++            continue;
++        }
++        const auto start = it.occurrenceStartDate();
++        if (!start.isValid()) {
++            continue;
++        }
++        const QDate begin = event->allDay() ? start.date() : start.toLocalTime().date();
++        // All-day events include their last date. A timed event ending at
++        // midnight belongs to the preceding day.
++        const auto end = it.occurrenceEndDate();
++        const QDate through = event->allDay()
++            ? begin.addDays(qMax<qint64>(0, event->dtStart().date().daysTo(event->dtEnd().date())))
++            : (end > start ? end.addMSecs(-1).toLocalTime().date() : begin);
++        for (auto day = qMax(first, begin); day <= qMin(last, through); day = day.addDays(1)) {
++            ++counts[day];
++        }
++    }
++}
++}
+--- a/src/kodaymatrix.h
++++ b/src/kodaymatrix.h
+@@ -199,8 +199,6 @@
+ 
+     void mouseMoveEvent(QMouseEvent *e) override;
+ 
+-    void resizeEvent(QResizeEvent *) override;
+-
+     void dragEnterEvent(QDragEnterEvent *e) override;
+ 
+     void dragMoveEvent(QDragMoveEvent *e) override;
+@@ -222,14 +220,6 @@
+      */
+     int getDayIndexFrom(int x, int y) const;
+ 
+-    /** calculates a "shaded" color from the supplied color object.
+-     *  (Copied from Cornelius's kdpdatebutton.cpp)
+-     *
+-     *  @param color source based on which a shaded color should be calculated.
+-     */
+-    QColor getShadedColor(const QColor &color) const;
+-
+-    /** updates mEvent list with all days that have events */
+     void updateEvents();
+ 
+     /** updates mEvent list with all days that have to-dos with due date */
+@@ -255,7 +245,8 @@
+         subsequently calling QDate::addDays(). */
+     QDate *mDays = nullptr;
+ 
+-    /** List for storing days which should be drawn using bold font. */
++    QHash<QDate, int> mCounts;
++    /** Fallback markers for tasks and journals. */
+     QList<QDate> mEvents;
+ 
+     /** stores holiday names of the days shown in the matrix. */
+@@ -278,14 +269,7 @@
+     /** index of last selected day. */
+     int mSelEnd;
+ 
+-    /** default width of the frame drawn around today if it is visible
+-        in the matrix. */
+-    int mTodayMarginWidth;
+-
+-    /** stores actual size of each day in the widget so we don't need to
+-     *  ask on every repaint.
+-     */
+-    QRect mDaySize;
++    int mHover = -1;
+ 
+     /**
+      * Indicate pending calendar changes.
+--- a/src/kodaymatrix.cpp
++++ b/src/kodaymatrix.cpp
+@@ -11,6 +11,8 @@
+ */
+ 
+ #include "kodaymatrix.h"
++#include "navigatorcounts_p.h"
++#include <QHoverEvent>
+ #include "koglobals.h"
+ #include "prefs/koprefs.h"
+ 
+@@ -43,7 +45,8 @@
+     mDays = new QDate[NUMDAYS];
+     mDayLabels = new QString[NUMDAYS];
+ 
+-    mTodayMarginWidth = 2;
++    setAttribute(Qt::WA_Hover);
++    setCursor(Qt::PointingHandCursor);
+     mSelEnd = mSelStart = NOSELECTION;
+ 
+     recalculateToday();
+@@ -69,20 +72,6 @@
+ 
+     setAcceptDrops(!mCalendars.empty());
+     updateIncidences();
+-}
+-
+-QColor KODayMatrix::getShadedColor(const QColor &color) const
+-{
+-    QColor shaded;
+-    int h = 0;
+-    int s = 0;
+-    int v = 0;
+-    color.getHsv(&h, &s, &v);
+-    s = s / 4;
+-    v = 192 + v / 4;
+-    shaded.setHsv(h, s, v);
+-
+-    return shaded;
+ }
+ 
+ KODayMatrix::~KODayMatrix()
+@@ -203,6 +192,10 @@
+ void KODayMatrix::updateIncidences()
+ {
+     mEvents.clear();
++    mCounts.clear();
++    if (!mStartDate.isValid()) {
++        return;
++    }
+ 
+     if (mHighlightEvents) {
+         updateEvents();
+@@ -285,70 +278,9 @@
+ 
+ void KODayMatrix::updateEvents()
+ {
+-    if (mEvents.count() == NUMDAYS) {
+-        mPendingChanges = false;
+-        // No point in wasting cpu, all days are bold already
+-        return;
+-    }
+-
++    const auto *prefs = KOPrefs::instance();
+     for (const auto &calendar : std::as_const(mCalendars)) {
+-        const auto eventlist = calendar->events(mDays[0], mDays[NUMDAYS - 1], calendar->timeZone());
+-        for (const KCalendarCore::Event::Ptr &ev : eventlist) {
+-            if (mEvents.count() == NUMDAYS) {
+-                // No point in wasting cpu, all days are bold already
+-                break;
+-            }
+-
+-            Q_ASSERT(ev);
+-            const ushort recurType = ev->recurrenceType();
+-            const QDateTime dtStart = ev->dtStart().toLocalTime();
+-
+-            // timed incidences occur in
+-            //   [dtStart(), dtEnd()[. All-day incidences occur in [dtStart(), dtEnd()]
+-            // so we subtract 1 second in the timed case
+-            const int secsToAdd = ev->allDay() ? 0 : -1;
+-            const QDateTime dtEnd = ev->dtEnd().toLocalTime().addSecs(secsToAdd);
+-
+-            if (!(recurType == KCalendarCore::Recurrence::rDaily && !KOPrefs::instance()->mDailyRecur)
+-                && !(recurType == KCalendarCore::Recurrence::rWeekly && !KOPrefs::instance()->mWeeklyRecur)) {
+-                KCalendarCore::DateTimeList timeDateList;
+-                const bool isRecurrent = ev->recurs();
+-                const int eventDuration = dtStart.daysTo(dtEnd);
+-
+-                if (isRecurrent) {
+-                    // Its a recurring event, find out in which days it occurs
+-                    timeDateList = ev->recurrence()->timesInInterval(QDateTime(mDays[0], {}, QTimeZone::LocalTime),
+-                                                                     QDateTime(mDays[NUMDAYS - 1], {}, QTimeZone::LocalTime));
+-                } else {
+-                    if (dtStart.date() >= mDays[0]) {
+-                        timeDateList.append(dtStart);
+-                    } else {
+-                        // The event starts in another month (not visible))
+-                        timeDateList.append(QDateTime(mDays[0], {}, QTimeZone::LocalTime));
+-                    }
+-                }
+-
+-                for (auto t = timeDateList.begin(); t != timeDateList.end(); ++t) {
+-                    // This could be a multiday event, so iterate from dtStart() to dtEnd()
+-                    QDate d = t->toLocalTime().date();
+-                    int j = 0;
+-
+-                    QDate occurrenceEnd;
+-                    if (isRecurrent) {
+-                        occurrenceEnd = d.addDays(eventDuration);
+-                    } else {
+-                        occurrenceEnd = dtEnd.date();
+-                    }
+-
+-                    do {
+-                        mEvents.append(d);
+-                        ++j;
+-                        d = d.addDays(1);
+-                    } while (d <= occurrenceEnd && j < NUMDAYS);
+-                }
+-            }
+-        }
+-        mPendingChanges = false;
++        Navigator::countEvents(mCounts, *calendar, mDays[0], mDays[NUMDAYS - 1], prefs->mDailyRecur, prefs->mWeeklyRecur);
+     }
+ }
+ 
+@@ -370,7 +302,9 @@
+ 
+ int KODayMatrix::getDayIndexFrom(int x, int y) const
+ {
+-    return 7 * (y / mDaySize.height()) + (KOGlobals::self()->reverseLayout() ? 6 - x / mDaySize.width() : x / mDaySize.width());
++    const int row = qBound(0, 6 * y / qMax(1, height()), 5);
++    const int col = qBound(0, 7 * x / qMax(1, width()), 6);
++    return 7 * row + (KOGlobals::self()->reverseLayout() ? 6 - col : col);
+ }
+ 
+ void KODayMatrix::calendarIncidenceAdded(const KCalendarCore::Incidence::Ptr &incidence)
+@@ -414,18 +348,26 @@
+ 
+ bool KODayMatrix::event(QEvent *event)
+ {
++    if (event->type() == QEvent::HoverMove || event->type() == QEvent::HoverLeave) {
++        const auto pos = static_cast<QHoverEvent *>(event)->position().toPoint();
++        const int index = event->type() == QEvent::HoverLeave ? -1 : getDayIndexFrom(pos.x(), pos.y());
++        if (index != mHover) {
++            mHover = index;
++            update();
++        }
++    }
+     if (KOPrefs::instance()->mEnableToolTips && event->type() == QEvent::ToolTip) {
+         auto helpEvent = static_cast<QHelpEvent *>(event);
+-
+-        // calculate which cell of the matrix the mouse is in
+-        QRect const sz = frameRect();
+-        int const dheight = sz.height() * 7 / 42;
+-        int const dwidth = sz.width() / 7;
+-        int const row = helpEvent->pos().y() / dheight;
+-        int const col = helpEvent->pos().x() / dwidth;
+-
+-        // show holiday names only
+-        QString const tipText = getHolidayLabel(col + row * 7);
++        const auto pos = helpEvent->pos();
++        const int index = getDayIndexFrom(pos.x(), pos.y());
++        QString tipText = getHolidayLabel(index);
++        if (const auto count = mCounts.value(mDays[index]); count > 0) {
++            if (!tipText.isEmpty()) {
++                tipText += QLatin1Char('\n');
++            }
++            tipText += QLocale().language() == QLocale::Russian ? QStringLiteral("Событий — %1").arg(count)
++                                                               : i18np("%1 event", "%1 events", count);
++        }
+         if (!tipText.isEmpty()) {
+             QToolTip::showText(helpEvent->globalPos(), tipText);
+         } else {
+@@ -639,170 +581,53 @@
+ 
+ void KODayMatrix::paintEvent(QPaintEvent *)
+ {
+-    QPainter p;
+-    const QRect rect = frameRect();
+-    const int dayHeight = mDaySize.height();
+-    const int dayWidth = mDaySize.width();
+-    int row;
+-    int column;
+-    const bool isRTL = KOGlobals::self()->reverseLayout();
+-
+-    QPalette const pal = palette();
+-
+-    p.begin(this);
+-
+-    // draw background
+-    p.fillRect(0, 0, rect.width(), rect.height(), QBrush(pal.color(QPalette::Base)));
+-
+-    // draw topleft frame
+-    p.setPen(pal.color(QPalette::Mid));
+-    p.drawRect(0, 0, rect.width() - 1, rect.height() - 1);
+-    // don't paint over borders
+-    p.translate(1, 1);
+-
+-    // draw selected days with highlighted background color
+-    if (mSelStart != NOSELECTION) {
+-        row = mSelStart / 7;
+-        // fix larger selections starting in the previous month
+-        if (row < 0 && mSelEnd > 0) {
+-            row = 0;
+-        }
+-        column = mSelStart - row * 7;
+-        const QColor selectionColor = KOPrefs::instance()->agendaGridHighlightColor();
+-
+-        if (row < 6 && row >= 0) {
+-            if (row == mSelEnd / 7) {
+-                // Single row selection
+-                p.fillRect(isRTL ? (7 - (mSelEnd - mSelStart + 1) - column) * dayWidth : column * dayWidth,
+-                           row * dayHeight,
+-                           (mSelEnd - mSelStart + 1) * dayWidth,
+-                           dayHeight,
+-                           selectionColor);
+-            } else {
+-                // draw first row to the right
+-                p.fillRect(isRTL ? 0 : column * dayWidth, row * dayHeight, (7 - column) * dayWidth, dayHeight, selectionColor);
+-                // draw full block till last line
+-                int selectionHeight = mSelEnd / 7 - row;
+-                if (selectionHeight + row >= 6) {
+-                    selectionHeight = 6 - row;
+-                }
+-                if (selectionHeight > 1) {
+-                    p.fillRect(0, (row + 1) * dayHeight, 7 * dayWidth, (selectionHeight - 1) * dayHeight, selectionColor);
+-                }
+-                // draw last block from left to mSelEnd
+-                if (mSelEnd / 7 < 6) {
+-                    int const selectionWidth = mSelEnd - 7 * (mSelEnd / 7) + 1;
+-                    p.fillRect(isRTL ? (7 - selectionWidth) * dayWidth : 0,
+-                               (row + selectionHeight) * dayHeight,
+-                               selectionWidth * dayWidth,
+-                               dayHeight,
+-                               selectionColor);
+-                }
+-            }
+-        }
+-    }
+-
+-    // iterate over all days in the matrix and draw the day label in appropriate colors
+-    const QColor textColor = pal.color(QPalette::Text);
+-    const QColor textColorShaded = getShadedColor(textColor);
+-    QColor actcol = textColorShaded;
+-    p.setPen(actcol);
+-    QPen tmppen;
+-
+-    const QList<QDate> workDays = CalendarSupport::workDays(mDays[0], mDays[NUMDAYS - 1]);
++    if (!mStartDate.isValid()) {
++        return;
++    }
++    QPainter painter(this);
++    painter.setRenderHint(QPainter::Antialiasing);
++    const auto pal = palette();
++    const auto accent = pal.color(QPalette::Active, QPalette::Highlight);
++    const bool rtl = KOGlobals::self()->reverseLayout();
++    const bool dark = pal.window().color().lightness() < 128;
++    const QColor dots = dark ? QColor(138, 147, 255) : QColor(75, 85, 187);
++    const qreal w = width() / 7.0;
++    const qreal h = height() / 6.0;
++    QFont dayFont = font();
++    dayFont.setWeight(QFont::Normal);
++    dayFont.setPixelSize(qMax(10, qMin(qRound(fontMetrics().height() * 0.96), int(h - 13))));
++    painter.setFont(dayFont);
++    const auto month = mDays[14].month();
+     for (int i = 0; i < NUMDAYS; ++i) {
+-        row = i / 7;
+-        column = isRTL ? 6 - (i - row * 7) : i - row * 7;
+-
+-        // if it is the first day of a month switch color from normal to shaded and vice versa
+-        if (mDays[i].day() == 1) {
+-            if (actcol == textColorShaded) {
+-                actcol = textColor;
+-            } else {
+-                actcol = textColorShaded;
+-            }
+-            p.setPen(actcol);
+-        }
+-
+-        // Reset pen color after selected days block
+-        if (i == mSelEnd + 1) {
+-            p.setPen(actcol);
+-        }
+-
+-        const bool holiday = !workDays.contains(mDays[i]);
+-
+-        const QColor holidayColorShaded = getShadedColor(KOPrefs::instance()->agendaHolidaysBackgroundColor());
+-
+-        // if today then draw rectangle around day
+-        if (mToday == i) {
+-            tmppen = p.pen();
+-            QPen todayPen(p.pen());
+-
+-            todayPen.setWidth(mTodayMarginWidth);
+-            // draw red rectangle for holidays
+-            if (holiday) {
+-                if (actcol == textColor) {
+-                    todayPen.setColor(KOPrefs::instance()->agendaHolidaysBackgroundColor());
+-                } else {
+-                    todayPen.setColor(holidayColorShaded);
+-                }
+-            }
+-            // draw gray rectangle for today if in selection
+-            if (i >= mSelStart && i <= mSelEnd) {
+-                const QColor grey(QStringLiteral("grey"));
+-                todayPen.setColor(grey);
+-            }
+-            p.setPen(todayPen);
+-            p.drawRect(column * dayWidth, row * dayHeight, dayWidth, dayHeight);
+-            p.setPen(tmppen);
+-        }
+-
+-        // if any events are on that day then draw it using a bold font
+-        if (mEvents.contains(mDays[i])) {
+-            QFont myFont = font();
+-            myFont.setBold(true);
+-            p.setFont(myFont);
+-        }
+-
+-        // if it is a holiday then use the default holiday color
+-        if (holiday) {
+-            if (actcol == textColor) {
+-                p.setPen(KOPrefs::instance()->agendaHolidaysBackgroundColor());
+-            } else {
+-                p.setPen(holidayColorShaded);
+-            }
+-        }
+-
+-        // draw selected days with special color
+-        if (i >= mSelStart && i <= mSelEnd && !holiday) {
+-            p.setPen(Qt::white);
+-        }
+-
+-        p.drawText(column * dayWidth, row * dayHeight, dayWidth, dayHeight, Qt::AlignHCenter | Qt::AlignVCenter, mDayLabels[i]);
+-
+-        // reset color to actual color
+-        if (holiday) {
+-            p.setPen(actcol);
+-        }
+-        // reset bold font to plain font
+-        if (mEvents.contains(mDays[i])) {
+-            QFont myFont = font();
+-            myFont.setBold(false);
+-            p.setFont(myFont);
+-        }
+-    }
+-    p.end();
+-}
+-
+-// ----------------------------------------------------------------------------
+-//  R E SI Z E   E V E N T   H A N D L I N G
+-// ----------------------------------------------------------------------------
+-
+-void KODayMatrix::resizeEvent(QResizeEvent *)
+-{
+-    QRect const sz = frameRect();
+-    mDaySize.setHeight(sz.height() * 7 / NUMDAYS);
+-    mDaySize.setWidth(sz.width() / 7);
++        const auto date = mDays[i];
++        const int column = rtl ? 6 - i % 7 : i % 7;
++        const QRectF cell(column * w, (i / 7) * h, w, h);
++        const bool selected = i >= mSelStart && i <= mSelEnd;
++        const bool today = i == mToday;
++        const bool hovered = i == mHover;
++        if (selected || today || hovered) {
++            auto fill = accent;
++            fill.setAlpha(selected ? 65 : hovered ? 32 : 0);
++            painter.setBrush(fill);
++            painter.setPen(QPen(today || selected ? accent : fill, today ? 1.5 : 1));
++            painter.drawRoundedRect(cell.adjusted(1.5, 1.5, -1.5, -1.5), 5, 5);
++        }
++        auto text = pal.windowText().color();
++        if (date.month() != month && !selected && !today) {
++            text.setAlpha(100);
++        }
++        painter.setPen(text);
++        painter.drawText(cell.translated(0, 2), Qt::AlignCenter, mDayLabels[i]);
++
++        const int count = qMin(5, mCounts.value(date, mEvents.contains(date) ? 1 : 0));
++        const qreal gap = qMin(8.0, (w - 7) / 5);
++        const qreal radius = qMin(2.0, gap * 0.28);
++        painter.setPen(Qt::NoPen);
++        painter.setBrush(dots);
++        for (int n = 0; n < count; ++n) {
++            painter.drawEllipse(QPointF(cell.center().x() + (n - (count - 1) / 2.0) * gap, cell.center().y() - qMin(h * 0.31, dayFont.pixelSize() * 0.8)), radius, radius);
++        }
++    }
+ }
+ 
+ /* static */
+--- a/src/autotests/testmeetings.cpp
++++ b/src/autotests/testmeetings.cpp
+@@ -8,6 +8,50 @@
+ #include <KSharedConfig>
+ #include <QStandardPaths>
+ #include <QTest>
++#include <QTimer>
++
++#include "../navigatorcounts_p.h"
++#include <KCalendarCore/MemoryCalendar>
++#include <QAbstractButton>
++#include <QIdentityProxyModel>
++#include <QPushButton>
++#include <QTextBrowser>
++
++// Populate a CollectionCalendar with test items without writing to Akonadi.
++class LateItems final : public QIdentityProxyModel
++{
++public:
++    Akonadi::Collection collection{123456};
++    QList<Akonadi::Item> items;
++
++    QModelIndex index(int row, int column, const QModelIndex & = {}) const override
++    {
++        return createIndex(row, column);
++    }
++
++    QVariant data(const QModelIndex &idx, int role) const override
++    {
++        if (role == Akonadi::EntityTreeModel::CollectionIdRole) {
++            return collection.id();
++        }
++        if (role == Akonadi::EntityTreeModel::ItemRole) {
++            return QVariant::fromValue(items.value(idx.row()));
++        }
++        return {};
++    }
++
++    void append(const KCalendarCore::Event::Ptr &event)
++    {
++        Akonadi::Item item(10000 + items.size());
++        item.setMimeType(KCalendarCore::Event::eventMimeType());
++        item.setParentCollection(collection);
++        item.setPayload(event);
++        const int row = items.size();
++        items.append(item);
++        QMetaObject::invokeMethod(this, "rowsInserted", Qt::DirectConnection,
++                                  Q_ARG(QModelIndex, index(0, 0)), Q_ARG(int, row), Q_ARG(int, row));
++    }
++};
+ 
+ // Reproduce the top-level widget type without starting a second application.
+ class KOrganizer : public QWidget
+@@ -26,11 +70,51 @@
+         QVERIFY(barrier->exec());
+         QTest::qWait(300);
+         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
++        // Run Akonadi's aboutToQuit handlers before static calendar teardown.
++        QTimer::singleShot(0, qApp, &QCoreApplication::quit);
++        QCoreApplication::exec();
++    }
++
++    void initTestCase()
++    {
++        QStandardPaths::setTestModeEnabled(true);
++        auto *barrier = new Akonadi::CollectionFetchJob(Akonadi::Collection::root(), Akonadi::CollectionFetchJob::Base);
++        QVERIFY(barrier->exec());
++    }
++
++    void dates()
++    {
++        using namespace KCalendarCore;
++        MemoryCalendar calendar(QTimeZone::systemTimeZone());
++        const QDate first(2026, 11, 30);
++        const auto last = first.addDays(41);
++        const auto add = [&](QDate day, const QString &summary, int minutes) {
++            auto event = Event::Ptr::create();
++            event->setSummary(summary);
++            event->setDtStart(day.startOfDay().addSecs(23 * 3600));
++            event->setDtEnd(event->dtStart().addSecs(minutes * 60));
++            calendar.addEvent(event);
++            return event;
++        };
++        add(first, QStringLiteral("Night"), 60);
++        add(first, QStringLiteral("Overnight"), 61);
++        add(first, QStringLiteral("[EXT] Canceled: skipped"), 15);
++        add(first, QStringLiteral("Skipped"), 15)->setStatus(Incidence::StatusCanceled);
++        for (int i = 0; i < 45; ++i) {
++            add(first.addDays(4), QString::number(i), 30);
++        }
++        add(last.addDays(-1), QStringLiteral("Series"), 30)->recurrence()->setDaily(1);
++        QHash<QDate, int> counts;
++        Navigator::countEvents(counts, calendar, first, last, true, true);
++        QCOMPARE(counts.value(first), 2);
++        QCOMPARE(counts.value(first.addDays(1)), 1);
++        QCOMPARE(counts.value(first.addDays(4)), 45);
++        QCOMPARE(counts.value(last), 1);
++        QCOMPARE(counts.size(), 5);
+     }
+ 
+     void preview()
+     {
+-        QStandardPaths::setTestModeEnabled(true);
+         auto config = KSharedConfig::openConfig();
+         KConfigGroup(config, QStringLiteral("General")).writeEntry("Current View", QStringLiteral("Agenda"));
+         KConfigGroup(config, QStringLiteral("Views")).writeEntry("ShownDatesCount", 7);
+@@ -41,6 +125,57 @@
+         QTRY_VERIFY(view.calendar()->entityTreeModel()->isCollectionTreeFetched());
+         auto *feed = view.currentView();
+         QVERIFY(feed && feed->inherits("KOWhatsNextView"));
++        auto *nav = view.findChild<QWidget *>(QStringLiteral("CalendarView::DateNavigator"));
++        QVERIFY(nav);
++        const auto button = [nav](const QString &name) { return nav->findChild<QPushButton *>(name); };
++        auto *years = button(QStringLiteral("periodTab2"));
++        auto *months = button(QStringLiteral("periodTab1"));
++        auto *days = button(QStringLiteral("periodTab0"));
++        auto *today = button(QStringLiteral("periodToday"));
++        auto *choice = button(QStringLiteral("periodChoice4"));
++        QVERIFY(years && months && days && today && choice);
++
++        LateItems model;
++        model.setSourceModel(view.calendar()->entityTreeModel());
++        auto source = Akonadi::CollectionCalendar::Ptr::create(&model, model.collection);
++        auto delayed = KCalendarCore::Event::Ptr::create();
++        delayed->setSummary(QStringLiteral("Late synthetic meeting"));
++        delayed->setDtStart(QDateTime::currentDateTime());
++        delayed->setDtEnd(delayed->dtStart().addSecs(1800));
++        model.append(delayed);
++        delayed->setCustomProperty("VOLATILE", "COLLECTION-ID", QString::number(model.collection.id()));
++        QCOMPARE(source->events().size(), 1);
++        const auto hasMeeting = [&] {
++            // Debian builds against the stock summary, the workstation uses cards.
++            for (auto *card : feed->findChildren<QAbstractButton *>()) {
++                if (card->accessibleName().contains(delayed->summary())) {
++                    return true;
++                }
++            }
++            for (auto *browser : feed->findChildren<QTextBrowser *>()) {
++                if (browser->toPlainText().contains(delayed->summary())) {
++                    return true;
++                }
++            }
++            return false;
++        };
++        QVERIFY(!hasMeeting());
++        Q_EMIT view.calendarAdded(source);
++        QTRY_VERIFY_WITH_TIMEOUT(hasMeeting(), 2000);
++        Q_EMIT view.calendarRemoved(source);
++        QTRY_VERIFY_WITH_TIMEOUT(!hasMeeting(), 2000);
++
++        years->click();
++        QVERIFY(years->isChecked());
++        choice->click();
++        QVERIFY(months->isChecked());
++        choice->click();
++        QVERIFY(days->isChecked());
++        months->click();
++        today->click();
++        QVERIFY(days->isChecked());
++        QCOMPARE(view.currentView(), feed);
++
+         auto *viewer = view.findChild<CalendarSupport::IncidenceViewer *>(QStringLiteral("EventViewer"));
+         QVERIFY(viewer);
+         view.showSideBar(false);

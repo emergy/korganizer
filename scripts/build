@@ -40,6 +40,16 @@ elif [[ $src == eventviews ]]; then
     packages=(libkpim6eventviews6 libeventviews-data libeventviews-dev)
 elif [[ $src == korganizer ]]; then
     apply_patch_file "$root/patches/meetings-navigation.patch"
+    apply_patch_file "$root/patches/meetings-refresh.patch"
+    sidebar="$root/patches/sidebar-calendar.patch"
+    if dpkg --compare-versions "$source" ge 4:26.12.0; then
+        # KDE renamed two palette accessors in the removed paint routine.
+        sed -e '/^-/s/agendaGridHighlightColor()/navigatorGridHighlightColor()/g' \
+            -e '/^-/s/agendaHolidaysBackgroundColor()/eventViewsPreferences()->holidayColor()/g' \
+            "$sidebar" > "$work/sidebar-calendar.patch"
+        sidebar="$work/sidebar-calendar.patch"
+    fi
+    apply_patch_file "$sidebar"
     packages=(korganizer)
     # Run tests under a private D-Bus session below. Debian ignores failures in dh_auto_test.
     # Akonadi needs a calendar resource to populate the collection tree.

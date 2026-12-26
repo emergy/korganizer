@@ -1,0 +1,55 @@
+Description: Refresh the meetings view after late Akonadi model changes
+Forwarded: no
+
+--- a/src/calendarview.cpp
++++ b/src/calendarview.cpp
+@@ -80,6 +80,7 @@
+ #include <QApplication>
+ #include <QClipboard>
+ #include <QFileDialog>
++#include <QTimer>
+ #include <QSplitter>
+ #include <QStackedWidget>
+ #include <QVBoxLayout>
+@@ -164,6 +165,32 @@
+ 
+     mDateNavigatorContainer = new DateNavigatorContainer(mLeftSplitter);
+     mDateNavigatorContainer->setObjectName(QLatin1StringView("CalendarView::DateNavigator"));
++
++    // CollectionCalendar consumes model signals synchronously. Read its new
++    // contents after the batch, without resetting the selected date or scroll.
++    auto *refresh = new QTimer(this);
++    refresh->setSingleShot(true);
++    refresh->setInterval(50);
++    const auto schedule = [refresh] {
++        if (!refresh->isActive()) {
++            refresh->start();
++        }
++    };
++    connect(this, &CalendarView::calendarAdded, refresh, schedule);
++    connect(this, &CalendarView::calendarRemoved, refresh, schedule);
++    auto *model = eventsModel();
++    connect(model, &QAbstractItemModel::rowsInserted, refresh, schedule);
++    connect(model, &QAbstractItemModel::rowsRemoved, refresh, schedule);
++    connect(model, &QAbstractItemModel::rowsMoved, refresh, schedule);
++    connect(model, &QAbstractItemModel::dataChanged, refresh, schedule);
++    connect(model, &QAbstractItemModel::modelReset, refresh, schedule);
++    connect(model, &QAbstractItemModel::layoutChanged, refresh, schedule);
++    connect(refresh, &QTimer::timeout, this, [this] {
++        updateUnmanagedViews();
++        if (auto *view = mViewManager->currentView(); view && view->inherits("KOWhatsNextView")) {
++            view->updateView();
++        }
++    });
+ 
+     mTodoList = new KOTodoView(true /*sidebar*/, mLeftSplitter);
+     mTodoList->setObjectName(QLatin1StringView("todolist"));
+@@ -2738,7 +2765,7 @@
+         return;
+     }
+ 
+-    const auto &deselectCalendar = *calendarIt;
++    const auto deselectCalendar = *calendarIt;
+     deselectCalendar->setFilter(nullptr);
+     mEnabledCalendars.removeOne(deselectCalendar);
+     mDateNavigatorContainer->removeCalendar(deselectCalendar);
